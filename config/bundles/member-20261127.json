@@ -1,0 +1,28 @@
+{
+  "schema": "netflix-tv-bundle-v1",
+  "id": "member-20261127_54832",
+  "baseUrl": "https://assets.nflxext.com/us/tvui/ql/20261127/54832/release/",
+  "entry": "darwinBootstrap.js",
+  "files": [
+    {
+      "path": "darwinBootstrap.js",
+      "sha256": "1dc2eec1a85846bb4462f39dc486dae258126144ebea3a80ad116da4533ca1d1",
+      "bytes": 2050767
+    },
+    {
+      "path": "urql.b71bd6f44b3605b79720.js",
+      "sha256": "508eb123b397f477eaf92a26efb6816b44e6f716e375f9e7a860db799b6949ab",
+      "bytes": 197568
+    },
+    {
+      "path": "tvui.foundation.906b0e0249354a1546eb.js",
+      "sha256": "e358b8b615090f38370f421ade5c2c46921c267877a38bb891246c61877eefb0",
+      "bytes": 292962
+    },
+    {
+      "path": "darwinMain.99d71a773c4145889923.js",
+      "sha256": "c02d3eb8e19722356286dae9c896b1aa46ba5fe2d88582a026fc04881d6d4b98",
+      "bytes": 2204663
+    }
+  ]
+}

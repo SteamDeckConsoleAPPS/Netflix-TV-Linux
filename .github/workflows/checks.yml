@@ -1,0 +1,46 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Check JavaScript syntax
+        run: node scripts/check.mjs
+      - name: Run offline tests
+        run: node --test test/*.test.cjs
+      - name: Check the development entry point
+        run: |
+          node src/app/main.cjs --help
+          node src/app/main.cjs --check
+
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libsdl2-dev libgles2-mesa-dev
+      - name: Build native helpers
+        run: python3 scripts/build-native.py
+      - name: Test native runtime boundaries
+        run: python3 -m unittest discover -s test -p '*_test.py' -v

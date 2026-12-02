@@ -1,0 +1,23 @@
+{
+  "name": "netflix-tv-linux",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Netflix TV/Console App for Linux",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/app/main.cjs",
+    "test": "node --test test/*.test.cjs",
+    "check": "node scripts/check.mjs",
+    "native:check": "python3 scripts/build-native.py --check",
+    "native:build": "python3 scripts/build-native.py",
+    "bundle:fetch": "node scripts/fetch-bundle.mjs",
+    "assets:import": "python3 scripts/import-runtime-assets.py"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/slaveitgr/Netflix-TV-Linux.git"
+  }
+}

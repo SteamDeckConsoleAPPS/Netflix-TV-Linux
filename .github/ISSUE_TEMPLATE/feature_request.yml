@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest an improvement to TV or Desktop mode.
+title: "[Feature] "
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What would this improve?
+      description: Describe the task you want to complete.
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Area
+      options:
+        - TV / Console mode
+        - Controller input
+        - Playback
+        - Desktop mode
+        - Installation / updates
+    validations:
+      required: true
