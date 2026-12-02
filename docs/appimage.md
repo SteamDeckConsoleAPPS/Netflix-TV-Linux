@@ -1,6 +1,6 @@
 # AppImage previews
 
-Two separate candidates are published under [GitHub Releases](https://github.com/slaveitgr/Netflix-TV-Linux/releases):
+Two separate candidates are published under [GitHub Releases](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/releases):
 
 | Channel | Branch | Playback path | Purpose |
 | --- | --- | --- | --- |
