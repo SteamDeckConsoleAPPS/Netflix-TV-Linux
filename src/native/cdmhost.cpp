@@ -26,7 +26,7 @@
 typedef std::vector<uint8_t> Bytes;
 #define LOG(...) do { fprintf(stderr, "[cdm] " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 
-static char SOCK_PATH[108];
+static char SOCK_PATH[sizeof(((sockaddr_un*)nullptr)->sun_path)];
 static const char* provisioning_url() { return getenv("NETFLIX_TV_PROVISION_URL"); }
 static std::string g_store_dir;
 static bool g_policy_probe = false;
@@ -698,8 +698,13 @@ int main(int argc, char** argv) {
     chmod(SOCK_PATH, 0600); LOG("escutando em %s", SOCK_PATH);
     for (;;) {
         int c = accept(s, nullptr, nullptr); if (c < 0) continue;
+#ifdef __APPLE__
+        uid_t peer_uid; gid_t peer_gid;
+        if (getpeereid(c, &peer_uid, &peer_gid) || peer_uid != getuid()) {
+#else
         struct ucred peer; socklen_t length = sizeof peer;
         if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &length) || peer.uid != getuid()) {
+#endif
             close(c); continue;
         }
         std::thread(client_thread, c).detach();

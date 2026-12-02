@@ -275,7 +275,8 @@ module.exports = function make(ctx) {
         else args.push('-vn', '-ac', '2', '-ar', '48000', '-f', 'pulse', '-name', 'Netflix', '-stream_name', 'Netflix', '-buffer_duration', '100', 'Netflix');
         mlog('ffmpeg', kind, 'seg', si, sz);
         const spawnedAt = perf.now(); if (kind === 'video') perf.count('decoderStarts');
-        proc = cp.spawn('ffmpeg', args, { stdio: ['pipe', 'pipe', 'pipe'] }); if ((holdOn && kind === 'audio') || paused) { try { proc.kill('SIGSTOP'); } catch {} } waitDrain = false; fed = sg.resumeFed || 0; sg.resumeFed = 0; const base = fed; let outN = 0;
+        const macAudio = process.platform === 'darwin' && kind === 'audio';
+        proc = cp.spawn(macAudio ? 'ffplay' : 'ffmpeg', macAudio ? ['-nodisp', '-autoexit', '-loglevel', 'error', '-f', 'mp4', '-i', 'pipe:0'] : args, { stdio: ['pipe', 'pipe', 'pipe'] }); if ((holdOn && kind === 'audio') || paused) { try { proc.kill('SIGSTOP'); } catch {} } waitDrain = false; fed = sg.resumeFed || 0; sg.resumeFed = 0; const base = fed; let outN = 0;
         const me = proc; CHILDREN.add(me); me.on('exit', () => CHILDREN.delete(me));
         let firstOutputTimer = null, stderrTail = '', inputBytes = 0, inputSampleCount = 0, inputMediaBytes = 0, previousOutputAt = null;
         me.__recordInput = data => { if (Buffer.isBuffer(data)) { inputBytes += data.length; if (!sg.raw) { const facts = mp4MediaFacts(data); inputSampleCount += facts.sampleCount; inputMediaBytes += facts.mediaBytes; } } };

@@ -1,5 +1,6 @@
 'use strict';
 function summarizeRuntimeFault(value) {
+  const serviceCodes = [];
   const text = [], types = [], seen = new Set(), recognizedFields = new Set();
   let textBytes = 0, nodes = 0, parsedStrings = 0;
   const kind = input => input === null ? 'null' : Array.isArray(input) ? 'array' : typeof input;
@@ -32,6 +33,12 @@ function summarizeRuntimeFault(value) {
       if (name !== undefined) recognizedFields.add(key);
       addType(name);
     }
+    for (const key of ['mslCode','errorcode','errorCode','code','displayCode','reportingCode']) {
+      const code = read(error,key);
+      if ((Number.isSafeInteger(code) && code >= 0 && code <= 999999999) || (typeof code === 'string' && /^(?:[0-9]{1,9}|(?:tvq|ui|nw|m|s|u|PBCS)[a-z0-9]*-[a-z0-9-]{1,32})$/i.test(code))) {
+        if (!serviceCodes.includes(code)) serviceCodes.push(code);
+      }
+    }
     for (const key of ['stack', 'message', 'innerError', 'cause', 'error', 'debug', 'nativeError', 'errors']) {
       const field = read(error, key);
       if (field !== undefined) recognizedFields.add(key);
@@ -46,9 +53,10 @@ function summarizeRuntimeFault(value) {
   const method = /\b([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*){0,6}) is not a function/.exec(combined);
   const missingMethod = method && method[1].length < 81 ? method[1] : undefined;
   const faultType = type ? type[1] : types.find(name => /^(?:Type|Reference|Range|Syntax|URI|Eval|Aggregate)Error$/.test(name)) || 'Error';
+  const policyDenied = /Playback not permitted by Content Usage Policies|manifest\/playapi-445/.test(combined);
   const validation = Array.isArray(value) && value[1] === 'NRDP_BUILD_VALIDATION' && value[2] === 'nrdp_build_validation';
   const validationErrors = validation ? read(read(value[0], 'errors') || {}, 'buildID') : undefined;
   const validationOptions = validation ? read(read(value[0], 'errors') || {}, 'envAndCmdLine') : undefined;
-  return { type: faultType, types: types.slice(0, 8), frames, ...(property ? { missingProperty: property[1] } : {}), ...(missingMethod ? { missingMethod } : {}), actionable: faultType !== 'Error' || types.some(name => name !== 'Error') || frames.length > 0 || !!property || !!missingMethod, inputKinds, recognizedFields: [...recognizedFields].sort(), ...(validation ? { diagnostic: 'nrdp-build-validation', validationCounts: { buildID: Array.isArray(validationErrors) ? validationErrors.length : null, envAndCmdLine: Array.isArray(validationOptions) ? validationOptions.length : null } } : {}) };
+  return { ...(policyDenied ? {policyDenied:true, policyCode:'PBCS-445'} : {}), ...(serviceCodes.length ? {serviceCodes:serviceCodes.slice(0,8)} : {}), type: faultType, types: types.slice(0, 8), frames, ...(property ? { missingProperty: property[1] } : {}), ...(missingMethod ? { missingMethod } : {}), actionable: faultType !== 'Error' || types.some(name => name !== 'Error') || frames.length > 0 || !!property || !!missingMethod, inputKinds, recognizedFields: [...recognizedFields].sort(), ...(validation ? { diagnostic: 'nrdp-build-validation', validationCounts: { buildID: Array.isArray(validationErrors) ? validationErrors.length : null, envAndCmdLine: Array.isArray(validationOptions) ? validationOptions.length : null } } : {}) };
 }
 module.exports = { summarizeRuntimeFault };

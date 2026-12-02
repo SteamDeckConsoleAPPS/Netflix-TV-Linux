@@ -40,3 +40,10 @@ session*.json
 # Explicit public service trust anchors; private keys remain excluded.
 !/packaging/trust/netflix-partner-root.pem
 !/packaging/trust/netflix-primary-root-2009.pem
+
+# macOS build products and private development environment
+*.dylib
+*.app/
+*.dmg
+.venv/
+.DS_Store

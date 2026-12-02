@@ -20,7 +20,7 @@ function validateConfig(value, directory = process.cwd()) {
   if (value.frameFormat !== undefined) { if (!['rgba', 'i420'].includes(value.frameFormat)) fail('INVALID_CONFIG', 'frameFormat must be rgba or i420.'); result.frameFormat = value.frameFormat; }
   if (value.videoCodecs !== undefined) { if (!['h264', 'h264-hevc'].includes(value.videoCodecs)) fail('INVALID_CONFIG', 'videoCodecs must be h264 or h264-hevc.'); result.videoCodecs = value.videoCodecs; }
   if (value.buildId !== undefined) { if (typeof value.buildId !== 'string' || !/^\d{8}_\d{4,8}$/.test(value.buildId)) fail('INVALID_CONFIG', 'Invalid build ID.'); result.buildId = value.buildId; }
-  if (value.displayBackend !== undefined) { if (!['x11','wayland'].includes(value.displayBackend)) fail('INVALID_CONFIG', 'Invalid display backend.'); result.displayBackend = value.displayBackend; }
+  if (value.displayBackend !== undefined) { if (!['x11','wayland','cocoa'].includes(value.displayBackend)) fail('INVALID_CONFIG', 'Invalid display backend.'); result.displayBackend = value.displayBackend; }
   if (value.snapshotFrames !== undefined) { if (!Number.isInteger(value.snapshotFrames) || value.snapshotFrames < 1 || value.snapshotFrames > 108000) fail('INVALID_CONFIG', 'Invalid snapshot frame count.'); result.snapshotFrames = value.snapshotFrames; }
   for (const key of ['bundleManifest', 'caFile', 'assetsDir', 'nativeDir', 'screenshot']) if (value[key] !== undefined) {
     if (typeof value[key] !== 'string' || !value[key] || value[key].includes('\0')) fail('INVALID_CONFIG', `Invalid ${key}.`);

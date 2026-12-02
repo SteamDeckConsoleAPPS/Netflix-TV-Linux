@@ -9,6 +9,16 @@ const zlib = require('node:zlib');
 const manifest = require('./bootstrap-manifest.json');
 const { readUiBuildMetadata } = require('../src/core/ui-build-metadata.cjs');
 const BUILD = manifest.buildId;
+const MAC = process.platform === 'darwin';
+const CDM_FILE = MAC ? 'libwidevinecdm.dylib' : 'libwidevinecdm.so';
+const CDM_ENTRY = `_platform_specific/${MAC ? 'mac_arm64' : 'linux_x64'}/${CDM_FILE}`;
+const CDM_RECORD = MAC ? manifest.widevineMacArm64 : manifest.widevine;
+function validateCdm(bytes) { return MAC ? validateMachO(bytes) : validateElf(bytes); }
+function validateMachO(bytes) {
+  if (bytes.length < 32 || bytes.readUInt32LE(0) !== 0xfeedfacf || bytes.readUInt32LE(4) !== 0x0100000c || bytes.readUInt32LE(12) !== 6)
+    throw error('SETUP_CDM_INVALID', 'A macOS ARM64 Mach-O Widevine dylib is required.');
+}
+
 const RELATIVE_RELEASE = `tvui/apps/gibbontvui/${BUILD}/release`;
 const NONMEMBER = 'https://secure.netflix.com/us/tvui/aui/20261104_53793/release/auiStartup.js?noMemberTarget=true&dt=1';
 const hash = data => crypto.createHash('sha256').update(data).digest('hex');
@@ -106,9 +116,12 @@ function verifyCrx(bytes, componentId = manifest.widevine.componentId) {
   if (!verified) throw error('SETUP_CRX_SIGNATURE', 'The Widevine developer signature did not verify.');
   return { zipOffset: offset };
 }
-function extractComponent(bytes, zipOffset) {
+function extractComponent(bytes, zipOffset, platform = process.platform) {
+  const mac = platform === 'darwin';
+  const CDM_ENTRY = mac ? '_platform_specific/mac_arm64/libwidevinecdm.dylib' : '_platform_specific/linux_x64/libwidevinecdm.so';
+  const CDM_RECORD = mac ? manifest.widevineMacArm64 : manifest.widevine;
   const selected = new Map(), wanted = new Map([
-    ['manifest.json', 65536], ['LICENSE', 256 * 1024], ['_platform_specific/linux_x64/libwidevinecdm.so', 64 * 1024 * 1024]
+    ['manifest.json', 65536], ['LICENSE', 256 * 1024], [CDM_ENTRY, 64 * 1024 * 1024], [CDM_ENTRY + '.sig', 65536]
   ]);
   let end = -1;
   for (let p = bytes.length - 22; p >= Math.max(zipOffset, bytes.length - 65557); p--) if (bytes.readUInt32LE(p) === 0x06054b50 && p + 22 + bytes.readUInt16LE(p + 20) === bytes.length) { end = p; break; }
@@ -135,22 +148,24 @@ function extractComponent(bytes, zipOffset) {
     if (value.length !== size) throw error('SETUP_ZIP_INVALID', 'Invalid decoded component size.');
     selected.set(name, value);
   }
-  if (position !== end || !selected.has('manifest.json') || !selected.has('_platform_specific/linux_x64/libwidevinecdm.so')) throw error('SETUP_ZIP_INVALID', 'Required Widevine files are missing.');
+  if (position !== end || !selected.has('manifest.json') || !selected.has(CDM_ENTRY)) throw error('SETUP_ZIP_INVALID', 'Required Widevine files are missing.');
+  if (mac && !selected.has(CDM_ENTRY + '.sig')) throw error('SETUP_CDM_INVALID', 'The macOS CDM signature is missing.');
   let metadata;
   try { metadata = JSON.parse(selected.get('manifest.json').toString('utf8')); } catch { throw error('SETUP_CDM_INVALID', 'Invalid Widevine component metadata.'); }
-  if (metadata.version !== manifest.widevine.version || !String(metadata['x-cdm-interface-versions']).split(',').includes('10')) throw error('SETUP_CDM_INVALID', 'The component does not declare the supported CDM10 interface.');
-  validateElf(selected.get('_platform_specific/linux_x64/libwidevinecdm.so'));
+  if (metadata.version !== CDM_RECORD.version || !String(metadata['x-cdm-interface-versions']).split(',').includes('10')) throw error('SETUP_CDM_INVALID', 'The component does not declare the supported CDM10 interface.');
+  (mac ? validateMachO : validateElf)(selected.get(CDM_ENTRY));
   return selected;
 }
 function validateElf(bytes) {
   if (bytes.length < 64 || bytes.toString('hex', 0, 6) !== '7f454c460201' || bytes.readUInt16LE(18) !== 62) throw error('SETUP_CDM_INVALID', 'A Linux x86_64 Widevine library is required.');
 }
 function browserCdm() {
+  if (MAC) return undefined;
   const choices = ['/opt/google/chrome/WidevineCdm/_platform_specific/linux_x64/libwidevinecdm.so', '/opt/google/chrome-beta/WidevineCdm/_platform_specific/linux_x64/libwidevinecdm.so'];
   const config = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
   for (const browser of ['google-chrome', 'chromium', 'BraveSoftware/Brave-Browser']) {
     const root = path.join(config, browser, 'WidevineCdm');
-    try { for (const version of fs.readdirSync(root).filter(v => /^\d+\.\d+\.\d+\.\d+$/.test(v)).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))) choices.push(path.join(root, version, '_platform_specific/linux_x64/libwidevinecdm.so')); } catch {}
+    try { for (const version of fs.readdirSync(root).filter(v => /^\d+\.\d+\.\d+\.\d+$/.test(v)).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))) choices.push(path.join(root, version, CDM_ENTRY)); } catch {}
   }
   return choices.find(file => { try { const s = fs.lstatSync(file); return s.isFile() && !s.isSymbolicLink(); } catch { return false; } });
 }
@@ -177,7 +192,7 @@ function trustBundle() {
   });
   // These are public trust anchors only. The generated bundle is private and
   // applied only to this application's TLS clients, never to the OS/browser.
-  const candidates = [...new Set([process.env.SSL_CERT_FILE, process.env.CURL_CA_BUNDLE, '/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/ca-bundle.pem'].filter(Boolean))];
+  const candidates = [...new Set([process.env.SSL_CERT_FILE, process.env.CURL_CA_BUNDLE, '/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/ca-bundle.pem', '/etc/ssl/cert.pem'].filter(Boolean))];
   let system;
   for (const file of candidates) {
     try {
@@ -207,7 +222,7 @@ function existingAssets(destination) {
   try { saved = JSON.parse(regular(path.join(destination, 'setup-manifest.json'), 65536)); } catch { throw error('SETUP_EXISTING_INVALID', 'Existing setup assets were left unchanged. Choose a new asset directory.'); }
   if (saved.schemaVersion !== 1 || saved.buildId !== BUILD || !Array.isArray(saved.files) || saved.files.length < 10 || saved.files.length > 32) throw error('SETUP_EXISTING_INVALID', 'Existing setup metadata is invalid.');
   const required = new Map(manifest.scripts.map(record => [scriptPath(record), record]));
-  for (const name of ['boot/upgrade_policy.json', 'boot/nonmember_policy.txt', 'cdm/libwidevinecdm.so', 'trust/ca.pem', 'NOTICE.txt']) required.set(name, null);
+  for (const name of ['boot/upgrade_policy.json', 'boot/nonmember_policy.txt', 'cdm/' + CDM_FILE, 'trust/ca.pem', 'NOTICE.txt']) required.set(name, null);
   const seen = new Set();
   for (const f of saved.files) {
     if (!f.path || path.isAbsolute(f.path) || f.path.includes('\\') || f.path.split('/').some(x => !x || x === '.' || x === '..') || seen.has(f.path) || !Number.isSafeInteger(f.bytes) || f.bytes < 1 || f.bytes > 64 * 1024 * 1024 || !/^[a-f0-9]{64}$/.test(f.sha256)) throw error('SETUP_EXISTING_INVALID', 'Existing setup metadata is invalid.');
@@ -218,11 +233,11 @@ function existingAssets(destination) {
     if (data.length !== f.bytes || hash(data) !== f.sha256) throw error('SETUP_EXISTING_INVALID', 'Existing setup assets changed. They were left untouched.');
   }
   if ([...required.keys()].some(name => !seen.has(name))) throw error('SETUP_EXISTING_INVALID', 'Existing setup assets are incomplete.');
-  validateElf(regular(path.join(destination, 'cdm/libwidevinecdm.so'), 64 * 1024 * 1024));
+  validateCdm(regular(path.join(destination, 'cdm/' + CDM_FILE), 64 * 1024 * 1024));
   return { assetsDir: destination, buildId: BUILD, caFile: path.join(destination, 'trust/ca.pem') };
 }
 async function ensureAssets({ destination, progress = () => {}, cdmSource, transport = fetch } = {}) {
-  if (process.platform !== 'linux' || process.arch !== 'x64') throw error('SETUP_ARCHITECTURE', 'This package supports Linux x86_64.');
+  if (!((process.platform === 'linux' && process.arch === 'x64') || (MAC && process.arch === 'arm64'))) throw error('SETUP_ARCHITECTURE', 'This package supports Linux x86_64 and macOS ARM64; use a native runtime.');
   destination = path.resolve(destination || path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local/share'), 'netflix-tv/assets/appimage-' + BUILD));
   let exists = false;
   try { fs.lstatSync(destination); exists = true; } catch (e) { if (e.code !== 'ENOENT') throw e; }
@@ -244,13 +259,14 @@ async function ensureAssets({ destination, progress = () => {}, cdmSource, trans
     const source = cdmSource || browserCdm();
     if (source) {
       progress('Importing your installed Widevine component…');
-      const bytes = regular(path.resolve(source), 64 * 1024 * 1024); validateElf(bytes); write('cdm/libwidevinecdm.so', bytes);
+      const bytes = regular(path.resolve(source), 64 * 1024 * 1024); validateCdm(bytes); write('cdm/' + CDM_FILE, bytes);
       const license = path.resolve(source, '../../../LICENSE');
       if (fs.existsSync(license)) write('cdm/LICENSE', regular(license, 256 * 1024));
     } else {
       progress('Downloading the Google Widevine component…');
-      const bytes = await download(manifest.widevine, transport), parsed = verifyCrx(bytes), component = extractComponent(bytes, parsed.zipOffset);
-      write('cdm/libwidevinecdm.so', component.get('_platform_specific/linux_x64/libwidevinecdm.so'));
+      const bytes = await download(CDM_RECORD, transport), parsed = verifyCrx(bytes), component = extractComponent(bytes, parsed.zipOffset);
+      write('cdm/' + CDM_FILE, component.get(CDM_ENTRY));
+      if (component.has(CDM_ENTRY + '.sig')) write('cdm/' + CDM_FILE + '.sig', component.get(CDM_ENTRY + '.sig'));
       write('cdm/manifest.json', component.get('manifest.json'));
       if (component.has('LICENSE')) write('cdm/LICENSE', component.get('LICENSE'));
     }
@@ -260,4 +276,4 @@ async function ensureAssets({ destination, progress = () => {}, cdmSource, trans
     return { assetsDir: destination, buildId: BUILD, caFile: path.join(destination, 'trust/ca.pem') };
   } catch (e) { fs.rmSync(staging, { recursive: true, force: true }); throw e; }
 }
-module.exports = { ensureAssets, download, verifyCrx, extractComponent, validateElf, routingPolicy, trustBundle, manifest };
+module.exports = { ensureAssets, download, verifyCrx, extractComponent, validateElf, validateMachO, routingPolicy, trustBundle, manifest };

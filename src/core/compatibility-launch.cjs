@@ -56,7 +56,7 @@ function prepareCompatibility(options) {
     if (!fs.existsSync(to)) { fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL); fs.chmodSync(to, 0o600); }
   }
   const env = {
-    PATH: '/usr/local/bin:/usr/bin:/bin', HOME: data, LANG: process.env.LANG || 'en_US.UTF-8',
+    PATH: process.platform === 'darwin' ? [path.dirname(process.execPath), process.env.NETFLIX_TV_TOOLS_BIN, '/opt/homebrew/bin', '/usr/bin', '/bin'].filter(Boolean).join(':') : '/usr/local/bin:/usr/bin:/bin', HOME: data, LANG: process.env.LANG || 'en_US.UTF-8',
     ...require('./packaged-environment.cjs').packagedEnvironment(),
     NETFLIX_TV_ASSETS_DIR: assets, NETFLIX_TV_NATIVE_DIR: native,
     NETFLIX_TV_DATA_DIR: data, NETFLIX_TV_CACHE_DIR: cache,
@@ -70,13 +70,13 @@ function prepareCompatibility(options) {
     JAR_FILE: path.join(data, 'cookies.json'), SCENE_FILE: path.join(runtime, 'scene.txt'),
     NODESKTOPENTRY: '1', CDM_OPS: 'none', NETFLIX_TV_TTS: '0', NOIDLEKICK: '1',
     NOSPLASH: '1', WINDOW: options.headless ? '0' : '1',
-    NOMSLRETRY: '1', NODE_TLS_REJECT_UNAUTHORIZED: '1', SDL_VIDEODRIVER: options.displayBackend || 'x11'
+    NOMSLRETRY: '1', NODE_TLS_REJECT_UNAUTHORIZED: '1', SDL_VIDEODRIVER: options.displayBackend || (process.platform === 'darwin' ? 'cocoa' : 'x11')
   };
   for (const name of ['DISPLAY','WAYLAND_DISPLAY','XDG_RUNTIME_DIR','XAUTHORITY','PULSE_SERVER']) if (process.env[name]) env[name] = process.env[name];
   if (options.seconds > 0) env.PROFEXIT = String(options.seconds * 1000);
   if (options.testInput && /^[0-9]+:(?:left|right|up|down|enter|back)(?:,[0-9]+:(?:left|right|up|down|enter|back))*$/.test(options.testInput)) env.INJECT = options.testInput;
   if (options.caFile) { env.NODE_EXTRA_CA_CERTS = path.resolve(options.caFile); env.CURL_CA_BUNDLE = path.resolve(options.caFile); }
-  const cdm = path.join(assets, 'cdm/libwidevinecdm.so');
+  const cdm = path.join(assets, 'cdm/' + (process.platform === 'darwin' ? 'libwidevinecdm.dylib' : 'libwidevinecdm.so'));
   if (fs.existsSync(cdm)) env.WVCDM_PATH = cdm; else env.NOCDMHOST = '1';
   if (options.screenshot) { env.SNAP = path.resolve(options.screenshot); env.SNAPFRAMES = String(options.snapshotFrames || 900); }
   env.NETFLIX_TV_FRAME_DIR = createFrameDirectory(runtime);

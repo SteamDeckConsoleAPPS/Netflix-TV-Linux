@@ -10,6 +10,7 @@ function bridge(t) {
   const sockets = [], copies = { concatenations: 0, bytes: 0 };
   const buffer = new Proxy(Buffer, { get(target, key) { if (key === 'concat') return (parts, total) => { copies.concatenations++; copies.bytes += total === undefined ? parts.reduce((sum, item) => sum + item.length, 0) : total; return Buffer.concat(parts, total); }; return target[key]; } });
   const context = { module: { exports: {} }, Buffer: buffer, process: { env: { NETFLIX_TV_RUNTIME_DIR: '/private-fixture' } }, require(name) {
+    if (name === '../core/playback-stages.cjs') return { stages: require('../src/core/playback-stages.cjs').createStages() };
     if (name === 'net') return { connect() { const socket = new EventEmitter(); socket.writes = []; socket.write = data => { socket.writes.push(data); }; socket.destroy = () => { socket.destroyed = true; socket.emit('close'); }; sockets.push(socket); return socket; } };
     return require(name);
   } };

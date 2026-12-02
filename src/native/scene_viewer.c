@@ -11,7 +11,19 @@ static int g_sc_on=0; static int g_sc[4]; static int g_cursor_want=0, g_cursor_c
 #include <time.h>
 #include <math.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#define GL_SILENCE_DEPRECATION
+#include <OpenGL/gl3.h>
+#define NTV_GLSL "#version 150\n#define highp\n"
+#define NTV_PRECISION ""
+#define NTV_POSITION "in vec2 aPos;\n"
+#define st_mtim st_mtimespec
+#else
 #include <GLES3/gl3.h>
+#define NTV_GLSL "#version 300 es\n"
+#define NTV_PRECISION "precision highp float; "
+#define NTV_POSITION "layout(location=0) in vec2 aPos;\n"
+#endif
 static int ws_mode=0, ws_w=1280, ws_h=720, ws_x=-1, ws_y=-1;
 static void ws_load(void){ const char*p=getenv("WINDOW_STATE"); if(!p) return; FILE*f=fopen(p,"r"); if(!f) return; int m,w,h,x,y; if(fscanf(f,"%d %d %d %d %d",&m,&w,&h,&x,&y)==5){ if(m>=0&&m<=2) ws_mode=m; if(w>=320&&w<=16384&&h>=240&&h<=16384){ ws_w=w; ws_h=h; } ws_x=x; ws_y=y; } fclose(f); }
 static void ws_save(void){ const char*p=getenv("WINDOW_STATE"); if(!p) return; FILE*f=ntv_private_file(p); if(!f) return; fprintf(f,"%d %d %d %d %d\n",ws_mode,ws_w,ws_h,ws_x,ws_y); fclose(f); }
@@ -68,8 +80,8 @@ static Widget* parse_scene(const char*path,int*vw,int*vh){
 }
 
 static const char* VS=
-"#version 300 es\n"
-"layout(location=0) in vec2 aPos;\n"
+NTV_GLSL
+NTV_POSITION
 "uniform vec4 uRect; uniform vec2 uView; uniform vec4 uUV;\n"
 "out vec2 vUV; out vec2 vPos; out highp vec2 vWorld;\nvoid main(){ vPos=aPos; vUV=uUV.xy+aPos*uUV.zw; vec2 p=uRect.xy+aPos*uRect.zw; vWorld=p;\n"
 " vec2 ndc=vec2(p.x/uView.x*2.0-1.0, 1.0-p.y/uView.y*2.0);\n"
@@ -83,8 +95,8 @@ static const char* VS=
 " vec2 q=abs(vWorld-rect.xy-b)-b+r; float d=length(max(q,0.0))+min(max(q.x,q.y),0.0)-r;\n" \
 " coverage=min(coverage,clamp(0.5-d,0.0,1.0)); } return coverage; }\n"
 static const char* FS=
-"#version 300 es\n"
-"precision highp float; uniform vec4 uColor; in vec2 vUV; in vec2 vPos; out vec4 o;\n"
+NTV_GLSL
+NTV_PRECISION "uniform vec4 uColor; in vec2 vUV; in vec2 vPos; out vec4 o;\n"
 ROUND_CLIP_GLSL
 "void main(){ float alpha=uColor.a*roundClipCoverage(); o=vec4(uColor.rgb*alpha,alpha); }\n";
 
@@ -247,8 +259,8 @@ static Tex* vid_get(const char*path){
 static GLuint uRSh;
 static GLuint rprog,uRRect,uRView,uRUV,uRSize,uRRad,uRSW,uRSC,uRFill,uRGrad,uRGOn,uRN,uRPos,uRCol,uRAlpha;
 static const char* RFS=
-"#version 300 es\n"
-"precision highp float; in vec2 vUV; in vec2 vPos; out vec4 o;\n"
+NTV_GLSL
+NTV_PRECISION "in vec2 vUV; in vec2 vPos; out vec4 o;\n"
 "uniform vec2 uSize; uniform vec2 uSh; uniform float uRad,uSW,uAlpha; uniform vec4 uSC,uFill,uGrad; uniform int uGOn,uN; uniform float uPos[4]; uniform vec4 uCol[4];\n"
 ROUND_CLIP_GLSL
 "void main(){ vec2 p=(vUV-0.5)*uSize; vec2 b=uSize*0.5; float r=min(uRad,min(b.x,b.y));\n"
@@ -263,8 +275,8 @@ ROUND_CLIP_GLSL
 "   if(uSh.y>0.0){ float din=-d-uSW; if(din>0.0){ float s=uSh.y*pow(1.0-smoothstep(0.0,uSh.x,din),1.5); c+=vec4(0.0,0.0,0.0,s)*(1.0-c.a); } } }\n"
 " o=c*min(cov,roundClipCoverage())*uAlpha; }\n";
 static const char* TFS=
-"#version 300 es\n"
-"precision highp float; uniform sampler2D uTex,uTexU,uTexV; uniform int uI420; uniform float uAlpha; uniform vec2 uSize; uniform float uRad,uFade,uClipRad; uniform vec4 uQuad,uClip; in vec2 vUV; in vec2 vPos; out vec4 o;\n"
+NTV_GLSL
+NTV_PRECISION "uniform sampler2D uTex,uTexU,uTexV; uniform int uI420; uniform float uAlpha; uniform vec2 uSize; uniform float uRad,uFade,uClipRad; uniform vec4 uQuad,uClip; in vec2 vUV; in vec2 vPos; out vec4 o;\n"
 ROUND_CLIP_GLSL
 "void main(){ vec4 c; if(uI420==1){ float y=(texture(uTex,vUV).r*255.0-16.0)/219.0; float u=(texture(uTexU,vUV).r*255.0-128.0)/224.0; float v=(texture(uTexV,vUV).r*255.0-128.0)/224.0; c=vec4(clamp(vec3(y+1.402*v,y-0.344136*u-0.714136*v,y+1.772*u),0.0,1.0),1.0); } else c=texture(uTex,vUV); float a=c.a*uAlpha; float mask=roundClipCoverage();\n"
 " if(uFade>0.0){ float f=clamp((1.0-vPos.y)/uFade,0.0,1.0); a*=f*f*(3.0-2.0*f); }\n"
@@ -290,10 +302,10 @@ static void use_program(GLuint program){
 static GLuint compile(GLenum t,const char*s){ GLuint sh=glCreateShader(t); glShaderSource(sh,1,&s,0); glCompileShader(sh);
     GLint ok; glGetShaderiv(sh,GL_COMPILE_STATUS,&ok); if(!ok){char l[1024]; glGetShaderInfoLog(sh,1024,0,l); fprintf(stderr,"shader: %s\n",l);} return sh; }
 static void gl_init(void){ GLuint vs=compile(GL_VERTEX_SHADER,VS),fs=compile(GL_FRAGMENT_SHADER,FS);
-    prog=glCreateProgram(); glAttachShader(prog,vs); glAttachShader(prog,fs); glLinkProgram(prog);
-    { GLuint tf=compile(GL_FRAGMENT_SHADER,TFS); tprog=glCreateProgram(); glAttachShader(tprog,vs); glAttachShader(tprog,tf); glLinkProgram(tprog);
+    prog=glCreateProgram(); glAttachShader(prog,vs); glAttachShader(prog,fs); glBindAttribLocation(prog,0,"aPos"); glLinkProgram(prog);
+    { GLuint tf=compile(GL_FRAGMENT_SHADER,TFS); tprog=glCreateProgram(); glAttachShader(tprog,vs); glAttachShader(tprog,tf); glBindAttribLocation(tprog,0,"aPos"); glLinkProgram(tprog);
       uTI420=glGetUniformLocation(tprog,"uI420"); uTU=glGetUniformLocation(tprog,"uTexU"); uTV=glGetUniformLocation(tprog,"uTexV"); uTRect=glGetUniformLocation(tprog,"uRect"); uTView=glGetUniformLocation(tprog,"uView"); uTAlpha=glGetUniformLocation(tprog,"uAlpha"); uTSamp=glGetUniformLocation(tprog,"uTex"); uTUV=glGetUniformLocation(tprog,"uUV"); uTSize=glGetUniformLocation(tprog,"uSize"); uTRad=glGetUniformLocation(tprog,"uRad"); uTFade=glGetUniformLocation(tprog,"uFade"); uTQuad=glGetUniformLocation(tprog,"uQuad"); uTClip=glGetUniformLocation(tprog,"uClip"); uTClipRad=glGetUniformLocation(tprog,"uClipRad"); if(getenv("VIEWDBG")) fprintf(stderr,"[vdbg] uniform locs rect=%d view=%d alpha=%d samp=%d uv=%d size=%d rad=%d fade=%d\n",(int)uTRect,(int)uTView,(int)uTAlpha,(int)uTSamp,(int)uTUV,(int)uTSize,(int)uTRad,(int)uTFade); }
-    { GLuint rf=compile(GL_FRAGMENT_SHADER,RFS); rprog=glCreateProgram(); glAttachShader(rprog,vs); glAttachShader(rprog,rf); glLinkProgram(rprog);
+    { GLuint rf=compile(GL_FRAGMENT_SHADER,RFS); rprog=glCreateProgram(); glAttachShader(rprog,vs); glAttachShader(rprog,rf); glBindAttribLocation(rprog,0,"aPos"); glLinkProgram(rprog);
       uRRect=glGetUniformLocation(rprog,"uRect"); uRView=glGetUniformLocation(rprog,"uView"); uRUV=glGetUniformLocation(rprog,"uUV"); uRSize=glGetUniformLocation(rprog,"uSize");
       uRSh=glGetUniformLocation(rprog,"uSh"); uRRad=glGetUniformLocation(rprog,"uRad"); uRSW=glGetUniformLocation(rprog,"uSW"); uRSC=glGetUniformLocation(rprog,"uSC"); uRFill=glGetUniformLocation(rprog,"uFill");
       uRGrad=glGetUniformLocation(rprog,"uGrad"); uRGOn=glGetUniformLocation(rprog,"uGOn"); uRN=glGetUniformLocation(rprog,"uN"); uRPos=glGetUniformLocation(rprog,"uPos"); uRCol=glGetUniformLocation(rprog,"uCol"); uRAlpha=glGetUniformLocation(rprog,"uAlpha"); }
@@ -434,8 +446,14 @@ int main(int argc,char**argv){
     SDL_SetHint("SDL_AUDIO_DEVICE_APP_NAME","Netflix TV"); SDL_SetHint("SDL_APP_NAME","Netflix TV"); SDL_SetHint("SDL_AUDIO_DEVICE_APP_ICON_NAME","netflix-tv-linux"); SDL_SetHint("SDL_APP_ICON_NAME","netflix-tv-linux"); SDL_SetHint("SDL_AUDIO_DEVICE_STREAM_NAME","Netflix TV"); SDL_SetHint("SDL_AUDIO_DEVICE_STREAM_ROLE","video");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS,"0"); SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS,"0");
     if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO|SDL_INIT_GAMECONTROLLER)!=0 && SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMECONTROLLER)!=0 && SDL_Init(SDL_INIT_VIDEO)!=0){ fprintf(stderr,"SDL: %s\n",SDL_GetError()); return 1; }
+#ifdef __APPLE__
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS,SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+#else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0);
+#endif
     ws_load();
     SDL_Window*win=SDL_CreateWindow("Netflix TV",
         (ws_x>=0&&ws_y>=0)?ws_x:SDL_WINDOWPOS_CENTERED,(ws_x>=0&&ws_y>=0)?ws_y:SDL_WINDOWPOS_CENTERED,ws_w,ws_h,SDL_WINDOW_OPENGL|SDL_WINDOW_RESIZABLE);
@@ -445,6 +463,7 @@ int main(int argc,char**argv){
     SDL_StartTextInput();
     SDL_GLContext ctx=SDL_GL_CreateContext(win);
     if (!ctx) { fprintf(stderr, "GL_CONTEXT_FAILED: %s\n", SDL_GetError()); SDL_DestroyWindow(win); SDL_Quit(); return 70; }
+    fprintf(stderr,"[renderer] backend=%s GL=%s renderer=%s GLSL=%s\n",SDL_GetCurrentVideoDriver(),glGetString(GL_VERSION),glGetString(GL_RENDERER),glGetString(GL_SHADING_LANGUAGE_VERSION));
     int swap_status=SDL_GL_SetSwapInterval(1); gl_init();
     ntv_viewer_perf_init(&viewer_perf,1,SDL_GL_GetSwapInterval(),swap_status);
     printf("[viewer] lendo cena de: %s (hot-reload). ESC/fechar p/ sair.\n", scenefile);

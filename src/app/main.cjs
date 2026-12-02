@@ -17,7 +17,7 @@ const HELP = `Netflix TV/Console App for Linux — development runtime\n\nUsage:
   --diagnostic               Use the separate native-contract diagnostic engine
   --screenshot FILE          Capture the actual native window to a private PPM
   --snapshot-frames N        Native frame capture delay (default 900)
-  --display-backend NAME     x11 or wayland (default x11)
+  --display-backend NAME     cocoa, x11 or wayland (platform default)
   --headless                 Run without opening a native window\n\nThe TV backend requires external assets and native helpers. Playback and quality depend on the service and runtime.\n`;
 function parseArgs(argv) {
   const values = {}; let config;

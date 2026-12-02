@@ -15,9 +15,7 @@ function reloadRequest(message) {
 function stopNativeHelper(plan, pid, name) {
   if (!Number.isSafeInteger(pid) || pid <= 1 || !plan.env.NETFLIX_TV_NATIVE_DIR) return;
   try {
-    const processDirectory = '/proc/' + pid;
-    if (process.getuid && fs.statSync(processDirectory).uid !== process.getuid()) return;
-    if (fs.readlinkSync(processDirectory + '/exe') !== path.join(plan.env.NETFLIX_TV_NATIVE_DIR, name)) return;
+    if (!require('./process-identity.cjs').isOwnedProcess(pid, path.join(plan.env.NETFLIX_TV_NATIVE_DIR, name))) return;
     process.kill(pid, 'SIGTERM');
   } catch {}
 }

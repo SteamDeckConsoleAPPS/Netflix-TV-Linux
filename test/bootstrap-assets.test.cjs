@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { ensureAssets, download, verifyCrx, extractComponent, validateElf, routingPolicy, trustBundle, manifest } = require('../packaging/bootstrap-assets.cjs');
+const { ensureAssets, download, verifyCrx, extractComponent: extractForPlatform, validateElf, validateMachO, routingPolicy, trustBundle, manifest } = require('../packaging/bootstrap-assets.cjs');
+const extractComponent = (bytes, offset) => extractForPlatform(bytes, offset, 'linux');
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 function varint(value) { const result = []; do { result.push(value % 128 | (value > 127 ? 128 : 0)); value = Math.floor(value / 128); } while (value); return Buffer.from(result); }
 const field = (number, value) => Buffer.concat([varint(number * 8 + 2), varint(value.length), value]);
@@ -102,4 +103,13 @@ test('setup rejects symlink destinations and incomplete completion markers', asy
   await assert.rejects(ensureAssets({ destination: link }), { code: 'SETUP_DESTINATION_UNSAFE' });
   fs.writeFileSync(path.join(real, 'setup-manifest.json'), JSON.stringify({ schemaVersion: 1, buildId: manifest.buildId, files: [] }), { mode: 0o600 });
   await assert.rejects(ensureAssets({ destination: real }), { code: 'SETUP_EXISTING_INVALID' });
+});
+
+ test('macOS component extraction requires ARM64 dylib and rejects ELF or Intel Mach-O', () => {
+  const macho = Buffer.alloc(64); macho.writeUInt32LE(0xfeedfacf,0); macho.writeUInt32LE(0x0100000c,4); macho.writeUInt32LE(6,12);
+  const list = entries().slice(0,2).concat([['_platform_specific/mac_arm64/libwidevinecdm.dylib',macho],['_platform_specific/mac_arm64/libwidevinecdm.dylib.sig',Buffer.from('fixture')]]);
+  assert.ok(extractForPlatform(zip(list),0,'darwin').has('_platform_specific/mac_arm64/libwidevinecdm.dylib'));
+  assert.throws(()=>validateMachO(elf()),{code:'SETUP_CDM_INVALID'});
+  macho.writeUInt32LE(0x01000007,4);
+  assert.throws(()=>extractForPlatform(zip(list),0,'darwin'),{code:'SETUP_CDM_INVALID'});
 });

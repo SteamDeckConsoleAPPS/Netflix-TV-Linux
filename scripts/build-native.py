@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import sys
 
+MAC = sys.platform == "darwin"
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -15,13 +17,13 @@ def dependencies(component):
     missing = [name for name in required if not shutil.which(name)]
     flags = []
     if component == 'viewer' and not missing:
-        check = subprocess.run(['pkg-config', '--cflags', '--libs', 'sdl2', 'glesv2'],
+        check = subprocess.run(['pkg-config', '--cflags', '--libs', 'sdl2'] + ([] if MAC else ['glesv2']),
                                capture_output=True, text=True)
         if check.returncode:
             missing.append('SDL2 and OpenGL ES development packages')
         else:
             import shlex
-            flags = shlex.split(check.stdout)
+            flags = shlex.split(check.stdout) + (['-framework', 'OpenGL'] if MAC else [])
     return missing, flags
 
 
@@ -49,11 +51,13 @@ def main(argv=None):
         if component == 'cdm':
             command = ['g++', '-std=c++17', '-O2', '-Wno-attributes', '-o',
                        str(output / 'cdmhost'), str(ROOT / 'src/native/cdmhost.cpp'),
-                       '-ldl', '-pthread']
+                       '-pthread'] + ([] if MAC else ['-ldl'])
         else:
             _, flags = dependencies(component)
             command = ['gcc', '-O2', '-pthread', '-o', str(output / 'scene_viewer'),
                        str(ROOT / 'src/native/scene_viewer.c')] + flags + ['-lm']
+        if MAC:
+            command = ['/usr/bin/arch', '-arm64', '/usr/bin/clang++' if component == 'cdm' else '/usr/bin/clang'] + command[1:] + ['-arch', 'arm64', '-mmacosx-version-min=' + __import__('os').environ.get('MACOSX_DEPLOYMENT_TARGET', __import__('platform').mac_ver()[0])]
         subprocess.run(command, check=True)
         print(f'Built {component}: {output}')
     return 0

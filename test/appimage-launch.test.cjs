@@ -14,7 +14,7 @@ test('packaged environment ignores arbitrary desktop loader and Python settings'
   try {
     fs.mkdirSync(path.join(root, 'usr/bin'), {recursive:true}); fs.writeFileSync(path.join(root, 'usr/bin/node'), 'fixture');
     const env = packagedEnvironment({NETFLIX_TV_APPDIR:root,LD_LIBRARY_PATH:'/untrusted',PYTHONHOME:'/untrusted'}, path.join(root,'usr/bin/node'));
-    assert.equal(env.PYTHONHOME,path.join(root,'usr'));
+    assert.equal(env.PYTHONHOME,path.join(fs.realpathSync(root),'usr'));
     assert.ok(!Object.values(env).some(value=>value.includes('/untrusted')));
     assert.throws(()=>packagedEnvironment({NETFLIX_TV_APPDIR:root},process.execPath),{code:'PACKAGED_RUNTIME_INVALID'});
   } finally { fs.rmSync(root,{recursive:true,force:true}); }

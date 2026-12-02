@@ -16,6 +16,9 @@ def font_path(family, weight, font_style=None):
             return out
     except Exception:
         pass
+    if sys.platform == "darwin":
+        name = {"bold": "Arial Bold.ttf", "italic": "Arial Italic.ttf", "bold italic": "Arial Bold Italic.ttf"}.get(style, "Arial.ttf")
+        return "/System/Library/Fonts/Supplemental/" + name
     _b = os.path.join(_BUNDLED_FONTS, "NotoSans-Regular.ttf")
     return _b if os.path.exists(_b) else "/usr/share/fonts/noto/NotoSans-Regular.ttf"
 
@@ -54,6 +57,9 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _BUNDLED_FONTS = os.path.join(_HERE, "..", "fonts")
 _NOTO = _BUNDLED_FONTS + "/" if os.path.isdir(_BUNDLED_FONTS) else "/usr/share/fonts/noto/"
 SYS_FALLBACK = [x for x in (_NOTO + n for n in ("NotoSansArabic-Regular.ttf","NotoSansHebrew-Regular.ttf","NotoSansDevanagari-Regular.ttf","NotoSansBengali-Regular.ttf","NotoSansGujarati-Regular.ttf","NotoSansGurmukhi-Regular.ttf","NotoSansKannada-Regular.ttf","NotoSansMalayalam-Regular.ttf","NotoSansOriya-Regular.ttf","NotoSansTamil-Regular.ttf","NotoSansTelugu-Regular.ttf","NotoSansThai-Regular.ttf","NotoSansGeorgian-Regular.ttf","NotoSansArmenian-Regular.ttf")) if os.path.exists(x)] + [x for x in (os.path.join(_BUNDLED_FONTS, "NotoSansCJK-Regular.ttc") if os.path.isdir(_BUNDLED_FONTS) else "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",) if os.path.exists(x)]
+
+if sys.platform == "darwin":
+    SYS_FALLBACK += [p for p in ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "/System/Library/Fonts/PingFang.ttc") if os.path.exists(p)]
 
 class Face:
     def __init__(self, r):

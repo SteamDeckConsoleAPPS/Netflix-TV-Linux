@@ -87,6 +87,7 @@ function fixtureViewer(t, root) {
   return { native, executable, remember: value => { pid = value; } };
 }
 function running(pid) {
+  if (process.platform === 'darwin') { const r = require('node:child_process').spawnSync('/bin/ps', ['-p', String(pid), '-o', 'stat='], {encoding:'utf8'}); return r.status === 0 && !!r.stdout.trim() && !/^[ZX]/.test(r.stdout.trim()); }
   try { const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8'); return !['Z', 'X'].includes(stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3)); }
   catch { return false; }
 }

@@ -15,6 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const cp = require('child_process');
+const { stages: playbackStages, instrumentStages } = require('../core/playback-stages.cjs');
 const { parseRichText, prepareRichTextRequest } = require('../core/rich-text.cjs');
 const { prepareUiPreference } = require('./ui-preference.cjs');
 const { recordPlaybackRepresentations, recordPlaybackSelection } = require('../core/playback-metrics.cjs');
@@ -47,11 +48,11 @@ process.on('uncaughtException', e=>recordRuntimeException(e,'process'));
   const done = (alive) => { try { c.destroy(); } catch {}
     if (alive) return;   // ja ha um cdmhost respondendo (iniciado a mao ou por uma execucao anterior)
     if (!fs.existsSync(bin)) { console.log('[cdmhost] binario nao encontrado em', bin, '(compile: g++ -std=c++17 -O2 -fPIC -Wno-attributes -o cdmhost cdmhost.cpp -ldl -lpthread)'); return; }
-    try { const log = fs.openSync((process.env.NETFLIX_TV_RUNTIME_DIR + '/cdmhost.log'), 'w'); const cdmLib = process.env.WVCDM_PATH || path.join(process.env.NETFLIX_TV_ASSETS_DIR, 'cdm/libwidevinecdm.so'); const ch = cp.spawn(bin, fs.existsSync(cdmLib) ? [cdmLib] : [], { cwd: path.dirname(bin), detached: true, stdio: ['ignore', log, log] }); ch.unref(); fs.writeFileSync(PIDF, String(ch.pid)); console.log('[cdmhost] iniciado (pid', ch.pid + ')'); }
+    try { const log = fs.openSync((process.env.NETFLIX_TV_RUNTIME_DIR + '/cdmhost.log'), 'w'); const cdmLib = process.env.WVCDM_PATH || path.join(process.env.NETFLIX_TV_ASSETS_DIR, 'cdm/' + (process.platform === 'darwin' ? 'libwidevinecdm.dylib' : 'libwidevinecdm.so')); const ch = cp.spawn(bin, fs.existsSync(cdmLib) ? [cdmLib] : [], { cwd: path.dirname(bin), detached: true, stdio: ['ignore', log, log] }); ch.unref(); fs.writeFileSync(PIDF, String(ch.pid)); console.log('[cdmhost] iniciado (pid', ch.pid + ')'); }
     catch (e) { console.log('[cdmhost] falha ao iniciar:', e.message); } };
   c.once('connect', () => done(true)); c.once('error', () => done(false));
 
-  process.on('exit', () => { if (globalThis.__restarting) return; try { const pid = +fs.readFileSync(PIDF, 'utf8'); if (pid > 1 && (/cdmhost/.test(fs.readFileSync('/proc/' + pid + '/comm', 'utf8')) || /cdmhost/.test(fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8')))) process.kill(pid, 'SIGTERM'); fs.unlinkSync(PIDF); } catch {} });
+  process.on('exit', () => { if (globalThis.__restarting) return; try { const pid = +fs.readFileSync(PIDF, 'utf8'); if (require('../core/process-identity.cjs').isOwnedProcess(pid, bin)) process.kill(pid, 'SIGTERM'); fs.unlinkSync(PIDF); } catch {} });
 })();
 
 if (process.env.OPENSTACK) Error.stackTraceLimit = 100;
@@ -85,6 +86,7 @@ function rememberUiPolicy(requestUrl,bytes,policyRequest) {
   } catch { safeRuntimeStatus('policy-status.json','discovery','POLICY_FORMAT_UNSUPPORTED'); }
 }
 function safeRuntimeStatus(file, scope, code, details={}) {
+  if(details.policyDenied===true) playbackStages.mark('POLICY_445');
   try { fs.writeFileSync(path.join(process.env.NETFLIX_TV_RUNTIME_DIR,file), JSON.stringify({scope,code,updatedAt:new Date().toISOString(),...details}), {mode:0o600}); } catch {}
 }
 function recordRuntimeException(error,scope) {
@@ -136,6 +138,7 @@ function loadChunk(fname, url, headers) {
   if (process.env.BACKLOCAL !== '0') code = code.split('An=(0,(_||(_=t(18123))).useGetSubmitActionCallback)(ze,{loggingCommand:null,loggingViewName:Me,parentLoggingViewName:Be.loggingViewName,route:mn,serverState:bn,setState:Sn,trackingInfo:Ne,transitionState:wn}),').join('An=function(__o){return function(a1,a2){var __done=!1,__go=function(){if(__done)return;__done=!0;try{var __h=t(98221);xn(__h.historyInsert({clViewName:null,pathname:"/welcomeContentLanding"},0));setTimeout(function(){try{xn(__h.historyPop())}catch(e){}},40)}catch(e){globalThis.__mark("[backlocal-err]",String(e))}},__r;try{__r=__o(a1,a2)}catch(e){__go();return}Promise.resolve(__r).then(function(){setTimeout(__go,30)},function(){__go()});setTimeout(__go,6000);return __r}}((0,(_||(_=t(18123))).useGetSubmitActionCallback)(ze,{loggingCommand:null,loggingViewName:Me,parentLoggingViewName:Be.loggingViewName,route:mn,serverState:bn,setState:Sn,trackingInfo:Ne,transitionState:wn})),');
   if (process.env.LICDBG && /nrdjs/.test(fname)) { try{ require('fs').writeFileSync((process.env.NETFLIX_TV_RUNTIME_DIR + '/nrdjs_dump.js'), code); }catch{} }
   if (/nrdjs/.test(fname)) {   // instrumentacao de debug (so loga o erro real do MSL)
+    code = instrumentStages(code);
     code = instrumentMediaOffers(code);
     code = instrumentMediaSelection(code);
     if (process.env.MARK) {
@@ -972,11 +975,12 @@ sandbox.__reqOk = (r)=>{ console.log('[REQ OK] keys', Object.keys(r||{}), 'bodyl
 sandbox.__nrdjsErr=(e)=>console.log('[NRDJS INIT ERR]', (e&&e.stack)||JSON.stringify(e)||e);
 
 globalThis.__mslBad = [];
-sandbox.__dbg=(r,s)=>{ console.log('[MSL FAIL]', deepfmt(r), '| aux:', deepfmt(s));
+sandbox.__playbackStage = event => playbackStages.mark(event);
+sandbox.__dbg=(r,s)=>{ safeRuntimeStatus('msl-status.json','msl','MSL_FAILURE',summarizeRuntimeFault(r)); console.log('[MSL FAIL]', deepfmt(r), '| aux:', deepfmt(s));
 
   try { if (r && (r.mslCode===200067 || /byte parsing/.test(String(r.message||'')))) { const now=Date.now(); __mslBad.push(now); while (__mslBad.length && now-__mslBad[0]>15000) __mslBad.shift();
     if (__mslBad.length>=3 && (+process.env.MSLRETRY||0)<2 && !process.env.NOMSLRETRY && !globalThis.__restarting) { console.log('[msl] falha de parsing repetida: reiniciando o boot (tentativa '+((+process.env.MSLRETRY||0)+1)+')'); setImmediate(()=>globalThis.__reloadAsMember('msl')); } } } catch {} };
-sandbox.__dbg2=(e)=>{ if(!global.__d2n) global.__d2n=0; if(global.__d2n++<(process.env.MSLSTACK?8:4)) console.log('[MSL RAW]', deepfmt(e), e&&e.stack&&String(e.stack).split('\\n').slice(0,process.env.MSLSTACK?14:4).join(' | ')); };
+sandbox.__dbg2=(e)=>{ safeRuntimeStatus('msl-raw-status.json','msl','MSL_FAILURE',summarizeRuntimeFault(e)); if(!global.__d2n) global.__d2n=0; if(global.__d2n++<(process.env.MSLSTACK?8:4)) console.log('[MSL RAW]', deepfmt(e), e&&e.stack&&String(e.stack).split('\\n').slice(0,process.env.MSLSTACK?14:4).join(' | ')); };
 sandbox.__exc=(t)=>{ if(!global.__en) global.__en=0; if(global.__en++<25) console.log('[EXC]', (t&&(t.stack||t.message))||deepfmt(t)); };
 sandbox.__cnt=()=>{ global.__c=(global.__c||0)+1; if(process.env.EXC){ const o=Error.stackTraceLimit; Error.stackTraceLimit=14; (global.__stacks=global.__stacks||[]).push(new Error().stack); Error.stackTraceLimit=o; } };
 if(process.env.EXC) setTimeout(()=>{ const st=global.__stacks||[]; for(const x of st.slice(-4)) console.log('[EXC] stack:\n'+x.split('\n').slice(2).map(l=>l.replace(/\(.*nrdjs.min.js[^:]*:/,'(nrdjs:')).join('\n')); },12000).unref();
@@ -1798,9 +1802,7 @@ function startViewer(){
     if (other && other !== process.pid) {
       let alive = false;
       try {
-        const st = fs.readFileSync('/proc/' + other + '/stat', 'utf8');
-        const state = st.slice(st.lastIndexOf(')') + 2, st.lastIndexOf(')') + 3);
-        alive = state !== 'Z' && state !== 'X' && fs.readFileSync('/proc/' + other + '/comm', 'utf8').trim() === fs.readFileSync('/proc/self/comm', 'utf8').trim();
+        alive = require('../core/process-identity.cjs').isOwnedProcess(other, process.execPath);
       } catch {}
       if (alive) { console.log('[host] outra instancia ja controla a janela (pid ' + other + '); saindo'); globalThis.__restarting = true; process.exit(0); }
     }
