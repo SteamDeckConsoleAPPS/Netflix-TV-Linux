@@ -9,7 +9,7 @@ Download the **main** AppImage, make it executable, and launch it. First run dow
 
 **Preview limitations:** fresh-machine and physical Steam Deck validation remain incomplete. This is not a 4K/HDR release. Setup and playback depend on Netflix availability and account access.
 
-For HEVC experiments, use the separate **HEVC preview** and [`hevc` branch](https://github.com/slaveitgr/Netflix-TV-Linux/tree/hevc). It has known stream-initialization failures and verifies its software HEVC decoder before use.
+For HEVC experiments, use the separate **HEVC preview** and [`hevc` branch](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/tree/hevc). It has known stream-initialization failures and verifies its software HEVC decoder before use.
 
 If FUSE is unavailable: `APPIMAGE_EXTRACT_AND_RUN=1 ./Netflix-TV-Linux-…AppImage`.
-See [AppImage setup and troubleshooting](https://github.com/slaveitgr/Netflix-TV-Linux/blob/main/docs/appimage.md).
+See [AppImage setup and troubleshooting](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/blob/main/docs/appimage.md).
