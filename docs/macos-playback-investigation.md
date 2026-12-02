@@ -4,6 +4,32 @@ Status: **preview; protected playback not demonstrated**. Login and Home prove
 neither content entitlement nor successful DRM playback. Host verification is an
 unresolved integration question, **not an established cause of E100**.
 
+## Runtime corrections after the branch review
+
+The native IPC writer now suppresses `SIGPIPE` per socket on Darwin with
+`SO_NOSIGPIPE`, and per send on Linux with `MSG_NOSIGNAL`. A client closing its
+connection during a response must fail that response without terminating the
+CDM host. Interrupted sends retry and partial sends retain their remaining bytes.
+This follows Apple's [socket guidance](https://developer.apple.com/library/archive/documentation/NetworkingInternetWeb/Conceptual/NetworkingOverview/CommonPitfalls/CommonPitfalls.html).
+
+Playback-stage counters remain exact in memory, but their private file is now
+updated at most once per 250 ms during normal operation and flushed on normal
+process exit. Previously every decode call and completion synchronously rewrote
+the file. A forced kill can still lose the last unflushed observations. No
+request, license, identifier or media payload is added to the report.
+
+Cross-platform validation on Linux: 197 JavaScript tests passed, 5 optional tests
+skipped; 11 native runtime tests and 8 mock-CDM policy tests passed. The native
+tests execute the actual writer with a closed peer and the default `SIGPIPE`
+handler. A separate syscall fixture exercises the Darwin option branch,
+interrupted sends and partial writes. Native test linker flags now select
+Darwin's built-in dynamic loader and `.dylib` fixtures where applicable.
+
+These are runtime correctness changes, **not a demonstrated PBCS-445 fix**.
+They have not been executed on macOS in this review, and do not establish
+protected playback, host verification or video quality. Rebuild and repeat the
+controlled Mac attempt before making a new playback claim.
+
 ## Reproducibility
 
 The two reported E100 attempts ran an uncommitted `macos-arm64` working tree

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -93,13 +94,14 @@ class PolicyProbeTests(unittest.TestCase):
         cls.temporary = tempfile.TemporaryDirectory()
         cls.work = Path(cls.temporary.name)
         cls.binary = cls.work / 'cdmhost'
-        cls.library = cls.work / 'fake-cdm.so'
+        cls.library = cls.work / ('fake-cdm.dylib' if sys.platform == 'darwin' else 'fake-cdm.so')
         fixture = cls.work / 'fake-cdm.cpp'
         fixture.write_text(FAKE_CDM)
         common = ['g++', '-std=c++17', '-Wno-attributes', '-pthread']
-        subprocess.run(common + [str(ROOT / 'src/native/cdmhost.cpp'), '-ldl',
+        subprocess.run(common + [str(ROOT / 'src/native/cdmhost.cpp')] +
+                       ([] if sys.platform == 'darwin' else ['-ldl']) + [
                                 '-o', str(cls.binary)], check=True)
-        subprocess.run(common + ['-shared', '-fPIC', '-I', str(ROOT / 'src/native'),
+        subprocess.run(common + ['-dynamiclib' if sys.platform == 'darwin' else '-shared', '-fPIC', '-I', str(ROOT / 'src/native'),
                                 str(fixture), '-o', str(cls.library)], check=True)
 
     @classmethod

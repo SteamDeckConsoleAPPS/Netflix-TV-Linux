@@ -485,7 +485,28 @@ static bool decrypt_segment(const Track& t, Bytes& seg, std::string& err, Bytes*
 
 enum { OP_PING = 1, OP_CREATE_SESSION = 2, OP_UPDATE_SESSION = 3, OP_CLOSE_SESSION = 4, OP_SET_INIT = 5, OP_DECRYPT_SEG = 6, OP_SET_CERT = 7, OP_VDEC_SEG = 8 };
 static bool read_full(int fd, void* b, size_t n) { uint8_t* p = (uint8_t*)b; while (n) { ssize_t k = read(fd, p, n); if (k <= 0) return false; p += k; n -= k; } return true; }
-static bool write_full(int fd, const void* b, size_t n) { const uint8_t* p = (const uint8_t*)b; while (n) { ssize_t k = write(fd, p, n); if (k <= 0) return false; p += k; n -= k; } return true; }
+static bool write_full(int fd, const void* b, size_t n) {
+#ifdef SO_NOSIGPIPE
+    // Darwin has no MSG_NOSIGNAL. A closed IPC client must fail this response,
+    // not terminate the CDM host and every unrelated playback session.
+    const int enabled = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof enabled)) return false;
+#endif
+    const uint8_t* p = (const uint8_t*)b;
+    while (n) {
+        ssize_t k = send(fd, p, n,
+#ifdef MSG_NOSIGNAL
+                         MSG_NOSIGNAL
+#else
+                         0
+#endif
+        );
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) return false;
+        p += k; n -= k;
+    }
+    return true;
+}
 static std::string S(const Bytes& b) { return std::string(b.begin(), b.end()); }
 
 static int handle(uint32_t op, const std::vector<Bytes>& a, std::vector<Bytes>& out) {

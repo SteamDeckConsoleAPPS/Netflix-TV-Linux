@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -103,7 +104,8 @@ class CdmStartupTests(unittest.TestCase):
         cls.temporary = tempfile.TemporaryDirectory()
         cls.binary = Path(cls.temporary.name) / 'cdmhost'
         subprocess.run(['g++', '-std=c++17', '-Wno-attributes',
-                        str(ROOT / 'src/native/cdmhost.cpp'), '-ldl', '-pthread',
+                        str(ROOT / 'src/native/cdmhost.cpp'), '-pthread',
+                        *([] if sys.platform == 'darwin' else ['-ldl']),
                         '-o', str(cls.binary)], check=True)
 
     @classmethod
@@ -131,6 +133,94 @@ class CdmStartupTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn('dlopen', result.stderr)
             self.assertFalse((runtime / 'cdm.sock').exists())
+
+
+class SocketWriterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which('g++'):
+            raise unittest.SkipTest('g++ is unavailable')
+        cls.temporary = tempfile.TemporaryDirectory()
+        work = Path(cls.temporary.name)
+        # Compile the actual writer body, not a second implementation of it.
+        source = (ROOT / 'src/native/cdmhost.cpp').read_text()
+        writer = source.split('static bool write_full(', 1)[1].split('static std::string S(', 1)[0]
+        harness = work / 'socket_writer.cpp'
+        harness.write_text('''#include <sys/socket.h>
+#include <unistd.h>
+#include <signal.h>
+#include <stdint.h>
+#include <errno.h>
+#include <string.h>
+static bool write_full(''' + writer + r'''
+int main() {
+    signal(SIGPIPE, SIG_DFL);
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return 10;
+    close(pair[1]);
+    if (write_full(pair[0], "closed", 6)) return 11;
+    close(pair[0]);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return 12;
+    char received[4] = {};
+    if (!write_full(pair[0], "test", 4) || read(pair[1], received, 4) != 4 ||
+        memcmp(received, "test", 4)) return 13;
+    close(pair[0]); close(pair[1]);
+    return 0;
+}
+''')
+        cls.probe = work / 'socket_writer'
+        subprocess.run(['g++', '-std=c++17', str(harness), '-o', str(cls.probe)], check=True)
+        # Exercise Darwin's separate API branch on non-Darwin CI as a bounded
+        # syscall fixture. This is not a claim that macOS itself was tested.
+        darwin = work / 'darwin_socket_writer.cpp'
+        darwin.write_text(r'''#include <sys/socket.h>
+#include <stdint.h>
+#include <errno.h>
+#undef MSG_NOSIGNAL
+#ifndef SO_NOSIGPIPE
+#define SO_NOSIGPIPE 0x1022
+#endif
+static int options, sends, option_result, failure, seen_flags;
+static int fixture_setsockopt(int, int level, int name, const void* value, socklen_t size) {
+    options++;
+    if (level != SOL_SOCKET || name != SO_NOSIGPIPE || size != sizeof(int) ||
+        *static_cast<const int*>(value) != 1) failure = 1;
+    return option_result;
+}
+static ssize_t fixture_send(int, const void*, size_t size, int flags) {
+    sends++; seen_flags |= flags;
+    if (sends == 1) { errno = EINTR; return -1; }
+    return size > 1 ? 1 : size;
+}
+#define setsockopt fixture_setsockopt
+#define send fixture_send
+static bool write_full(''' + writer + r'''
+int main() {
+    option_result = -1;
+    if (write_full(9, "test", 4) || options != 1 || sends) return 20;
+    option_result = 0;
+    if (!write_full(9, "test", 4) || options != 2 || sends != 5 ||
+        seen_flags || failure) return 21;
+    return 0;
+}
+''')
+        cls.darwin_probe = work / 'darwin_socket_writer'
+        subprocess.run(['g++', '-std=c++17', str(darwin), '-o', str(cls.darwin_probe)], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, 'temporary'):
+            cls.temporary.cleanup()
+
+    def test_closed_client_cannot_kill_host_with_default_sigpipe_handler(self):
+        result = subprocess.run([str(self.probe)], capture_output=True, timeout=3)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b'')
+        self.assertEqual(result.stderr, b'')
+
+    def test_darwin_socket_option_failure_partial_writes_and_eintr_fixture(self):
+        result = subprocess.run([str(self.darwin_probe)], capture_output=True, timeout=3)
+        self.assertEqual(result.returncode, 0)
 
 
 class NativeSourceTests(unittest.TestCase):
