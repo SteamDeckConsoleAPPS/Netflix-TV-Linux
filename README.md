@@ -1,5 +1,7 @@
 # Netflix TV/Console App for Linux
 
+> **Android TV branch:** the initial native APK builds successfully and provides controller input and local device checks. TV runtime integration, sign-in and playback are still pending. See the [Android port instructions and milestones](android/README.md). Linux playback results below apply to the existing Linux application.
+
 **The Netflix TV experience, built for a controller and a Linux screen.**
 
 Browse the original TV interface, choose your profile and watch in a native Linux window. Designed for the couch, with Steam Deck and SteamOS as target platforms.
