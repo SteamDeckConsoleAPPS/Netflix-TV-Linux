@@ -1,5 +1,6 @@
 #include "include/content_decryption_module.h"
 #include "runtime_paths.h"
+#include "cenc_metadata.h"
 #include <cerrno>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -302,11 +303,17 @@ struct Track {
     uint32_t scheme = 0;
     uint8_t kid[16] = {0}; uint8_t iv_size = 8; uint8_t crypt = 0, skip = 0; Bytes const_iv; bool protected_ = false;
     bool video = false; int w = 0, h = 0; Bytes avcc; uint8_t profile_idc = 100;
+    ntv_cenc::Init encryption;
 };
 static std::map<std::string, Track> g_tracks;
 static std::mutex g_trk_mx;
 
-static bool process_init(Bytes& b, Track& t) {
+static bool process_init(Bytes& b, Track& t, std::string* error = nullptr) {
+    std::string metadata_error;
+    if (!ntv_cenc::init_metadata(b, t.encryption, metadata_error)) {
+        if (error) *error = metadata_error;
+        return false;
+    }
     Box moov; size_t end = b.size(); size_t pos = 0; Box x; bool have = false;
     while (next_box(b, pos, end, x)) { if (!strcmp(x.type, "moov")) { moov = x; have = true; break; } pos = x.off + x.size; }
     if (!have) return false;
@@ -346,6 +353,7 @@ static bool process_init(Bytes& b, Track& t) {
         }
         tpos = trak.off + trak.size;
     }
+    for (size_t type : t.encryption.clearTypes) memcpy(b.data() + type, "free", 4);
     return true;
 }
 
@@ -392,92 +400,65 @@ static bool vdec_init(const Track& t, std::string& err) {
     if (st != cdm::kSuccess) { err = "InitializeVideoDecoder status " + std::to_string((int)st); return false; }
     return true;
 }
-struct SampleEnc { Bytes iv; std::vector<cdm::SubsampleEntry> subs; };
 struct VRange { size_t from = 0, maxn = (size_t)-1, next = 0; bool partial = false; };
 static bool decrypt_segment(const Track& t, Bytes& seg, std::string& err, Bytes* frames = nullptr, VRange* vr = nullptr) {
-    size_t gi = 0;
-    size_t pos = 0; Box mf; int done = 0;
-    while (next_box(seg, pos, seg.size(), mf)) {
-        if (strcmp(mf.type, "moof")) { pos = mf.off + mf.size; continue; }
-        size_t moof_off = mf.off; Box traf; size_t tpos = mf.off + mf.hdr, tend = mf.off + mf.size;
-        while (next_box(seg, tpos, tend, traf)) {
-            if (!strcmp(traf.type, "traf")) {
-                Box tfhd, trun, senc, saiz, saio;
-                if (!find_child(seg, traf, "tfhd", tfhd) || !find_child(seg, traf, "trun", trun)) { tpos = traf.off + traf.size; continue; }
-
-                const uint8_t* th = &seg[tfhd.off + tfhd.hdr]; uint32_t tf = rd32(th) & 0xffffff; size_t o = 8; uint64_t base_off = moof_off; uint32_t def_size = 0;
-                if (tf & 1) { base_off = rd64(th + o); o += 8; } if (tf & 2) o += 4; if (tf & 8) o += 4; if (tf & 0x10) { def_size = rd32(th + o); o += 4; } if (tf & 0x20) o += 4;
-
-                const uint8_t* tr = &seg[trun.off + trun.hdr]; uint32_t rf = rd32(tr) & 0xffffff; uint32_t cnt = rd32(tr + 4); size_t ro = 8; int32_t data_off = 0;
-                if (rf & 1) { data_off = (int32_t)rd32(tr + ro); ro += 4; } if (rf & 4) ro += 4;
-                std::vector<uint32_t> sizes(cnt);
-                for (uint32_t i = 0; i < cnt; i++) { if (rf & 0x100) ro += 4; if (rf & 0x200) { sizes[i] = rd32(tr + ro); ro += 4; } else sizes[i] = def_size; if (rf & 0x400) ro += 4; if (rf & 0x800) ro += 4; }
-
-                std::vector<SampleEnc> encs(cnt);
-                bool have_senc = find_child(seg, traf, "senc", senc);
-                if (have_senc) {
-                    const uint8_t* s = &seg[senc.off + senc.hdr]; uint32_t sf = rd32(s) & 0xffffff; uint32_t n = rd32(s + 4); size_t so = 8; bool use_sub = sf & 2;
-                    for (uint32_t i = 0; i < n && i < cnt; i++) {
-                        if (t.iv_size) { encs[i].iv.assign(s + so, s + so + t.iv_size); so += t.iv_size; }
-                        if (use_sub) { uint16_t sc = (s[so] << 8) | s[so + 1]; so += 2; for (uint16_t k = 0; k < sc; k++) { cdm::SubsampleEntry e; e.clear_bytes = (s[so] << 8) | s[so + 1]; e.cipher_bytes = rd32(s + so + 2); so += 6; encs[i].subs.push_back(e); } }
-                    }
-                    memcpy(&seg[senc.off + 4], "free", 4);
-                } else if (find_child(seg, traf, "saiz", saiz) && find_child(seg, traf, "saio", saio)) {
-                    const uint8_t* zi = &seg[saiz.off + saiz.hdr]; uint32_t zf = rd32(zi) & 0xffffff; size_t zo = 4; if (zf & 1) zo += 8; uint8_t def = zi[zo]; uint32_t zc = rd32(zi + zo + 1); const uint8_t* per = zi + zo + 5;
-                    const uint8_t* oi = &seg[saio.off + saio.hdr]; uint8_t ov = oi[0]; uint32_t of = rd32(oi) & 0xffffff; size_t oo = 4; if (of & 1) oo += 8; uint32_t oc = rd32(oi + oo); oo += 4;
-                    uint64_t aux = ov ? rd64(oi + oo) : rd32(oi + oo); size_t so = moof_off + aux; (void)oc;
-                    for (uint32_t i = 0; i < zc && i < cnt; i++) {
-                        uint32_t isz = def ? def : per[i]; size_t start = so;
-                        if (t.iv_size) { encs[i].iv.assign(&seg[so], &seg[so] + t.iv_size); so += t.iv_size; }
-                        if (isz > (uint32_t)t.iv_size) { uint16_t sc = (seg[so] << 8) | seg[so + 1]; so += 2; for (uint16_t k = 0; k < sc; k++) { cdm::SubsampleEntry e; e.clear_bytes = (seg[so] << 8) | seg[so + 1]; e.cipher_bytes = rd32(&seg[so + 2]); so += 6; encs[i].subs.push_back(e); } }
-                        so = start + isz;
-                    }
-                    memcpy(&seg[saiz.off + 4], "free", 4); memcpy(&seg[saio.off + 4], "free", 4);
-                } else { tpos = traf.off + traf.size; continue; }
-
-                size_t sp = base_off + data_off;
-                for (uint32_t i = 0; i < cnt; i++) {
-                    uint32_t ssz = sizes[i]; if (sp + ssz > seg.size()) { err = "amostra fora do segmento"; return false; }
-                    if (frames && vr) {
-                        if (gi < vr->from) { sp += ssz; gi++; continue; }
-                        if (gi >= vr->from + vr->maxn) { vr->next = gi; vr->partial = true; return true; }
-                        gi++;
-                    }
-                    SampleEnc& e = encs[i];
-                    Bytes iv16 = e.iv.empty() ? t.const_iv : e.iv; iv16.resize(16, 0);
-                    if (!e.iv.empty() || !t.const_iv.empty()) {
-                        cdm::InputBuffer_2 in; memset(&in, 0, sizeof in);
-                        in.data = &seg[sp]; in.data_size = ssz; in.encryption_scheme = (t.scheme == 0x63626373) ? cdm::EncryptionScheme::kCbcs : cdm::EncryptionScheme::kCenc;
-                        in.key_id = t.kid; in.key_id_size = 16; in.iv = iv16.data(); in.iv_size = 16;
-                        in.subsamples = e.subs.empty() ? nullptr : e.subs.data(); in.num_subsamples = (uint32_t)e.subs.size();
-                        in.pattern.crypt_byte_block = t.crypt; in.pattern.skip_byte_block = t.skip;
-                        if (frames) {
-
-                            { size_t q = sp, qe = sp + ssz; while (q + 4 <= qe) { uint32_t nl = rd32(&seg[q]); seg[q] = 0; seg[q + 1] = 0; seg[q + 2] = 0; seg[q + 3] = 1; q += 4 + (size_t)nl; } }
-
-                            Bytes pre; std::vector<cdm::SubsampleEntry> subs2;
-                            { bool idr = false; size_t q = sp, qe = sp + ssz; while (q + 5 <= qe) { if ((seg[q + 4] & 31) == 5) idr = true;   size_t r = q + 4; while (r + 4 <= qe && !(seg[r] == 0 && seg[r + 1] == 0 && seg[r + 2] == 0 && seg[r + 3] == 1)) r++; q = r; if (r + 4 > qe) break; }
-                              if (idr && !g_annexb_extra.empty()) { pre = g_annexb_extra; pre.insert(pre.end(), seg.begin() + sp, seg.begin() + sp + ssz); cdm::SubsampleEntry ps; ps.clear_bytes = (uint32_t)g_annexb_extra.size(); ps.cipher_bytes = 0; subs2.push_back(ps); for (auto& se : e.subs) subs2.push_back(se);
-                                in.data = pre.data(); in.data_size = (uint32_t)pre.size(); in.subsamples = subs2.data(); in.num_subsamples = (uint32_t)subs2.size(); } }
-                            HVideoFrame vf; cdm::Status vs; static int64_t vts = 0; in.timestamp = vts; vts += 40000;
-                            { std::lock_guard<std::mutex> l(g_cdm_mx); vs = g_cdm->DecryptAndDecodeFrame(in, &vf); }
-                            if (vs != cdm::kSuccess && vs != cdm::kNeedMoreData) { char hx[64]; for (int q = 0; q < 16 && q < (int)ssz; q++) snprintf(hx + q * 2, 3, "%02x", seg[sp + q]); LOG("VIDEO_DECODE_FAILED status=%d", (int)vs); }
-                            if (vs == cdm::kSuccess) { append_i420(vf, *frames); done++; }
-                            else if (vs != cdm::kNeedMoreData) { err = "DecryptAndDecodeFrame status " + std::to_string((int)vs); return false; }
-                            sp += ssz; continue;
-                        }
-                        HDecrypted blk; cdm::Status st;
-                        { std::lock_guard<std::mutex> l(g_cdm_mx); st = g_cdm->Decrypt(in, &blk); }
-                        if (st != cdm::kSuccess) { LOG("DECRYPT_FAILED status=%d", (int)st); if (st == cdm::kNoKey) report_no_usable_key(t.kid, sizeof t.kid); err = "Decrypt status " + std::to_string((int)st); return false; }
-                        cdm::Buffer* ob = blk.DecryptedBuffer(); if (!ob || ob->Size() != ssz) { err = "tamanho decriptado inesperado"; return false; }
-                        memcpy(&seg[sp], ob->Data(), ssz); done++;
-                    }
-                    sp += ssz;
-                }
-            }
-            tpos = traf.off + traf.size;
+    size_t gi = 0; int done = 0;
+    std::vector<ntv_cenc::Sample> samples; std::vector<size_t> clear;
+    if (!ntv_cenc::fragment_metadata(seg, t.encryption, samples, clear, err)) return false;
+    for (size_t type : clear) memcpy(seg.data() + type, "free", 4);
+    for (const auto& sample : samples) {
+        size_t sp = sample.offset; uint32_t ssz = sample.size;
+        if (frames && vr) {
+            if (gi < vr->from) { sp += ssz; gi++; continue; }
+            if (gi - vr->from >= vr->maxn) { vr->next = gi; vr->partial = true; return true; }
+            gi++;
         }
-        pos = mf.off + mf.size;
+        const auto& cfg = sample.encryption;
+        if (cfg.isProtected || frames) {
+            cdm::InputBuffer_2 in; memset(&in, 0, sizeof in);
+            in.data = &seg[sp]; in.data_size = ssz;
+            in.encryption_scheme = !cfg.isProtected ? cdm::EncryptionScheme::kUnencrypted :
+                (t.encryption.scheme == ntv_cenc::tag('c','b','c','s') ? cdm::EncryptionScheme::kCbcs : cdm::EncryptionScheme::kCenc);
+            Bytes iv16 = sample.iv; if (cfg.isProtected) iv16.resize(16, 0);
+            std::vector<cdm::SubsampleEntry> subs;
+            for (const auto& entry : sample.subsamples) subs.push_back({entry.clear, entry.cipher});
+            if (cfg.isProtected) {
+                in.key_id = cfg.kid.data(); in.key_id_size = cfg.kid.size();
+                in.iv = iv16.data(); in.iv_size = iv16.size();
+                in.subsamples = subs.empty() ? nullptr : subs.data(); in.num_subsamples = subs.size();
+                in.pattern.crypt_byte_block = cfg.crypt; in.pattern.skip_byte_block = cfg.skip;
+            }
+            if (frames) {
+
+                bool idr = false; ntv_cenc::ClearCursor clear_nal(sample);
+                for (size_t at = 0; at < ssz;) {
+                    // The native H264 decoder consumes Annex B. Never
+                    // inspect or rewrite a protected length/header.
+                    if (ssz - at < 5 || !clear_nal.contains(at, 5)) { err = "CENC_VDEC_PROTECTED_NAL_HEADER_UNSUPPORTED"; return false; }
+                    uint32_t length = ntv_cenc::be32(seg.data() + sp + at);
+                    if (!length || length > ssz - at - 4) { err = "CENC_VDEC_NAL_BOUNDS"; return false; }
+                    if ((seg[sp + at + 4] & 31) == 5) idr = true;
+                    memcpy(seg.data() + sp + at, "\0\0\0\1", 4);
+                    at += 4 + size_t(length);
+                }
+                Bytes pre; std::vector<cdm::SubsampleEntry> subs2;
+                {
+                  if (idr && !g_annexb_extra.empty()) { pre = g_annexb_extra; pre.insert(pre.end(), seg.begin() + sp, seg.begin() + sp + ssz); cdm::SubsampleEntry ps; ps.clear_bytes = (uint32_t)g_annexb_extra.size(); ps.cipher_bytes = 0; subs2.push_back(ps); for (auto& se : subs) subs2.push_back(se);
+                    in.data = pre.data(); in.data_size = (uint32_t)pre.size();
+                    if (cfg.isProtected) { in.subsamples = subs2.data(); in.num_subsamples = (uint32_t)subs2.size(); } } }
+                HVideoFrame vf; cdm::Status vs; static int64_t vts = 0; in.timestamp = vts; vts += 40000;
+                { std::lock_guard<std::mutex> l(g_cdm_mx); vs = g_cdm->DecryptAndDecodeFrame(in, &vf); }
+                if (vs != cdm::kSuccess && vs != cdm::kNeedMoreData) { char hx[64]; for (int q = 0; q < 16 && q < (int)ssz; q++) snprintf(hx + q * 2, 3, "%02x", seg[sp + q]); LOG("VIDEO_DECODE_FAILED status=%d", (int)vs); }
+                if (vs == cdm::kSuccess) { append_i420(vf, *frames); done++; }
+                else if (vs != cdm::kNeedMoreData) { err = "DecryptAndDecodeFrame status " + std::to_string((int)vs); return false; }
+                sp += ssz; continue;
+            }
+            HDecrypted blk; cdm::Status st;
+            { std::lock_guard<std::mutex> l(g_cdm_mx); st = g_cdm->Decrypt(in, &blk); }
+            if (st != cdm::kSuccess) { LOG("DECRYPT_FAILED status=%d", (int)st); if (st == cdm::kNoKey) report_no_usable_key(cfg.kid.data(), cfg.kid.size()); err = "Decrypt status " + std::to_string((int)st); return false; }
+            cdm::Buffer* ob = blk.DecryptedBuffer(); if (!ob || ob->Size() != ssz) { err = "tamanho decriptado inesperado"; return false; }
+            memcpy(&seg[sp], ob->Data(), ssz); done++;
+        }
     }
     if (vr && !vr->partial) vr->next = gi;
     (void)done; return true;
@@ -508,7 +489,7 @@ static int handle(uint32_t op, const std::vector<Bytes>& a, std::vector<Bytes>& 
         { std::lock_guard<std::mutex> l(g_cdm_mx); g_cdm->SetServerCertificate(id, a[0].data(), (uint32_t)a[0].size()); }
         Prom p; if (!wait_promise(id, p) || !p.ok) { LOG("set_cert rejeitado %s", p.err.c_str()); return 1; } return 0; }
     case OP_SET_INIT: {
-        if (a.size() < 2) return 1; Bytes init = a[1]; Track t; if (!process_init(init, t)) { out.push_back(Bytes{ 'b', 'a', 'd' }); return 1; }
+        if (a.size() < 2) return 1; Bytes init = a[1]; Track t; if (!process_init(init, t, &err)) { out.push_back(Bytes(err.begin(), err.end())); return 1; }
         { std::lock_guard<std::mutex> l(g_trk_mx); g_tracks[S(a[0])] = t; }
         { char kh[40]; for (int q = 0; q < 16; q++) snprintf(kh + q * 2, 3, "%02x", t.kid[q]); LOG("TRACK_INITIALIZED"); }
         std::string verr; bool vd = t.protected_ && t.video && !getenv("CDM_NOVDEC") && vdec_init(t, verr); if (t.protected_ && t.video && !vd) LOG("vdec init falhou: %s", verr.c_str());
@@ -528,7 +509,7 @@ static int handle(uint32_t op, const std::vector<Bytes>& a, std::vector<Bytes>& 
         out.push_back(frames); out.push_back(Bytes(nt.begin(), nt.end())); return 0; }
     case OP_DECRYPT_SEG: {
         if (a.size() < 2) return 1; Track t; { std::lock_guard<std::mutex> l(g_trk_mx); auto it = g_tracks.find(S(a[0])); if (it == g_tracks.end()) { out.push_back(Bytes{ 'n', 'o', 'i', 'n', 'i', 't' }); return 1; } t = it->second; }
-        Bytes seg = a[1]; if (t.protected_ && !decrypt_segment(t, seg, err)) { LOG("decrypt falhou: %s", err.c_str()); out.push_back(Bytes(err.begin(), err.end())); return 1; }
+        Bytes seg = a[1]; if (!decrypt_segment(t, seg, err)) { LOG("decrypt falhou: %s", err.c_str()); out.push_back(Bytes(err.begin(), err.end())); return 1; }
         out.push_back(seg); return 0; }
     default: return 1;
     }

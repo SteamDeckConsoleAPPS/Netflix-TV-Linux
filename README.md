@@ -1,5 +1,7 @@
 # Netflix TV/Console App for Linux
 
+> **UHD research branch:** `research/uhd-cenc` contains experimental [CENC metadata work](docs/cenc-research.md). The working playback checkpoint remains on [`main`](https://github.com/slaveitgr/Netflix-TV-Linux/tree/main). This research has not established Netflix 4K playback.
+
 **The Netflix TV experience, built for a controller and a Linux screen.**
 
 Browse the original TV interface, choose your profile and watch in a native Linux window. Designed for the couch, with Steam Deck and SteamOS as target platforms.

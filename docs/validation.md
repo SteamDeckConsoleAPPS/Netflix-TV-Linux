@@ -18,7 +18,7 @@ The final native pixel checks explicitly selected Mesa software rendering in an 
 
 The existing Linux development session demonstrated protected H.264 playback with actual decoded **1920 × 1080** frames. The user confirmed the higher-resolution picture, but still reported momentary picture freezes and later whole-system freezes. Neither zero recorded drops nor passing synthetic tests establishes smooth playback.
 
-The ongoing session was not restarted to apply the new source/request cleanup, hybrid input, corner fixes or policy-probe code. These additions have automated coverage; actual current-Home appearance, full mouse/touch navigation and complete playback regression testing of the published checkpoint remain required. The screenshots in the README are earlier compatibility captures and are labeled accordingly.
+At initial publication, the ongoing session had not been restarted to apply the new source/request cleanup, hybrid input, corner fixes or policy-probe code. A later controlled launch of the published helpers again decoded **1920 × 1080** through the I420 path. Actual current-Home appearance, full mouse/touch navigation and sustained playback regression testing remain required. The screenshots in the README are earlier compatibility captures and are labeled accordingly.
 
 No physical Steam Deck, Android/Android TV or macOS validation is claimed. Packaging and automatic TV UI updates remain pending.
 

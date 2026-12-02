@@ -1,5 +1,7 @@
 # Netflix TV/Console App for Linux
 
+> **Branch έρευνας UHD:** το `research/uhd-cenc` περιέχει πειραματική [υποστήριξη metadata CENC](docs/cenc-research.md). Το λειτουργικό checkpoint παραμένει στο [`main`](https://github.com/slaveitgr/Netflix-TV-Linux/tree/main). Η έρευνα δεν έχει επιτύχει αναπαραγωγή Netflix 4K.
+
 **Η εμπειρία Netflix TV, με χειριστήριο και οθόνη Linux.**
 
 Περιήγηση στην αυθεντική TV διεπαφή, επιλογή προφίλ και προβολή σε native παράθυρο Linux. Σχεδιασμένο για τον καναπέ, με το Steam Deck και το SteamOS ως πλατφόρμες στόχους.

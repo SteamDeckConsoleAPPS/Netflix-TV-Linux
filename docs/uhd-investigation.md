@@ -16,6 +16,23 @@ Netflix documents UHD support for qualifying Windows systems, Safari on compatib
 
 These are useful reference implementations for future platform work. A browser name, CPU architecture or a Linux-based operating system does not establish that this runtime has access to the same protected-media services. This project has not reproduced either the Safari or ChromeOS protected playback path.
 
+## Independent check in the normal Chrome browser
+
+A local secure-context capability page was opened in the installed Chrome, separately from this application. It requested temporary, nonpersistent Widevine access and queried hypothetical policies without creating media sessions, loading Netflix, requesting licenses or playing media.
+
+| Browser query | Observed result |
+| --- | --- |
+| H.264 with unspecified, software-secure crypto or software-secure decode robustness | Supported |
+| H.264 with hardware-secure crypto, decode or all robustness | `NotSupportedError` |
+| HEVC Main10 `hvc1.2.4.L153.B0` with software-secure decode | `NotSupportedError` |
+| The tested VP9 and AV1 configurations with software-secure decode | Supported |
+| Policy with no minimum HDCP | `usable` |
+| Policy requiring HDCP 2.2 | `output-restricted` |
+
+This independently reproduces the policy restriction through Chrome's own host, rather than only through our compatibility host. The queries establish support for those requested configurations, not actual codec decoding, a numeric DRM security level or Netflix UHD authorization. The [Chromium desktop output-protection proxy](https://chromium.googlesource.com/chromium/src/+/main/chrome/browser/media/output_protection_proxy.cc) itself supplies no non-ChromeOS protection-enabling backend.
+
+The connected Linux DRM outputs also advertised no UHD mode: both connector mode lists topped out at 1920 × 1080. A final protected-UHD presentation test therefore needs an appropriate display path as well as a working protected-media implementation.
+
 ## Two independent gates in the original client
 
 Focused static analysis of the original member client `20261127_54832` identified the following conditions. No original bundles or extracted application code are included in this repository.
@@ -49,6 +66,10 @@ The shipped CDM header also lacks an HEVC codec enum in its protected-video deco
 A completed read-only inspection used the DRM connector API on NVIDIA 580.178.04. DP-1 and HDMI-A-1 were connected at 1920 × 1080. Neither exposed `Content Protection`, `HDCP Content Type` or another HDCP property, including with atomic properties visible to the querying client. The inspected NVIDIA settings attribute inventory likewise exposed no matching HDCP status attribute.
 
 This establishes **no verified physical HDCP status through the inspected interfaces**. It does not establish that the GPU, cables or displays lack HDCP support. No output mode, protection property, driver or display configuration was changed.
+
+A further bounded review of the exact NVIDIA 580.178.04 sources, all twelve published `ctrl0073` headers, NV-CONTROL and NVML found no supported authenticated-link status/version query for this setup. Capability bits and cache-update commands do not measure an engaged link. In contrast, the [615.71.10 connector implementation](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/615.71.10/kernel-open/nvidia-drm/nvidia-drm-connector.c) has actual driver-backed content-protection events and properties. NVIDIA identifies 580 as the final Linux branch for Pascal, so that newer implementation is not a supported upgrade path for the GTX 1080. See the [580 headers](https://github.com/NVIDIA/open-gpu-kernel-modules/tree/580.178.04/src/common/sdk/nvidia/inc/ctrl/ctrl0073) and [NVIDIA support policy](https://nvidia.custhelp.com/app/answers/detail/a_id/3142).
+
+ChromeOS provides a useful architectural reference, with a separate hardware-secure CDM factory, protected decode/scanout and a device provider. Its [factory](https://chromium.googlesource.com/chromium/src/+/main/chromeos/components/cdm_factory_daemon/chromeos_cdm_factory.cc) checks Verified Access, while its [VA-API wrapper](https://chromium.googlesource.com/chromium/src/+/main/media/gpu/vaapi/vaapi_wrapper.cc) implements protected sessions only for its supported platform integration. Copying these interfaces does not supply the required provider, driver or device provisioning. No equivalent working backend has been established here.
 
 For a driver that implements them, the [kernel connector properties](https://kernel.org/doc/html/v6.7/gpu/drm-kms.html#standard-connector-properties) distinguish requested protection from driver-confirmed `ENABLED`. Type 1 with enabled protection requires the newer HDCP path; Type 0 alone does not distinguish 1.4 from 2.2. These semantics do not demonstrate that the current NVIDIA driver exposes such a backend.
 
