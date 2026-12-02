@@ -1,5 +1,16 @@
 # Changelog
 
+## Linux startup diagnostics — 2026-12-02
+
+- Keep host Wayland/X11/XCB/xkbcommon libraries together with the host graphics driver instead of shadowing them with older packaged clients.
+- Add `--check-graphics`, which initializes SDL/GLES3, compiles shaders and checks a synthetic rendered pixel without signing in.
+- Preserve graphics/backend errors and distinguish first-run dialog failure from user cancellation.
+- Record fixed-code, private startup status per channel and propagate failed renderer exits to the launcher.
+- Select available X11/Wayland sessions consistently and retain Gaming Mode fullscreen markers.
+- Create private IPC FIFOs with the bundled Python, avoiding host coreutils loader conflicts inside the packaged environment.
+
+Validated with synthetic GLX/EGL rendering and automated checks. The reported Steam Deck startup failure still needs a physical-device retest; these checks do not certify playback.
+
 ## Development checkpoint — 2026-12-02
 
 ### Added

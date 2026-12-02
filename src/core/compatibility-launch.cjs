@@ -6,12 +6,14 @@ const { superviseCompatibility } = require('./compatibility-supervisor.cjs');
 const { appPaths, ensurePrivateDirectory, createRunDirectory, createFrameDirectory } = require('./paths.cjs');
 const { fail } = require('./errors.cjs');
 const { STREAMING_POOL_BYTES } = require('./media-budget.cjs');
+const { resolveDisplayEnvironment } = require('./display-environment.cjs');
 function ownedDirectory(directory) {
   const resolved = path.resolve(directory); const stat = fs.lstatSync(resolved);
   if (!stat.isDirectory() || stat.isSymbolicLink() || (process.getuid && stat.uid !== process.getuid())) fail('UNSAFE_ASSETS', 'External assets must be in an owned regular directory.');
   return resolved;
 }
 function prepareCompatibility(options) {
+  const display = resolveDisplayEnvironment({ displayBackend: options.displayBackend, headless: !!options.headless });
   const selectedAssets = options.assetsDir || process.env.NETFLIX_TV_ASSETS_DIR;
   if (!selectedAssets) fail('ASSETS_REQUIRED', 'Select external UI assets with --assets-dir or local configuration.');
   const assets = ownedDirectory(selectedAssets);
@@ -70,9 +72,9 @@ function prepareCompatibility(options) {
     JAR_FILE: path.join(data, 'cookies.json'), SCENE_FILE: path.join(runtime, 'scene.txt'),
     NODESKTOPENTRY: '1', CDM_OPS: 'none', NETFLIX_TV_TTS: '0', NOIDLEKICK: '1',
     NOSPLASH: '1', WINDOW: options.headless ? '0' : '1',
-    NOMSLRETRY: '1', NODE_TLS_REJECT_UNAUTHORIZED: '1', SDL_VIDEODRIVER: options.displayBackend || 'x11'
+    NOMSLRETRY: '1', NODE_TLS_REJECT_UNAUTHORIZED: '1', ...display.env
   };
-  for (const name of ['DISPLAY','WAYLAND_DISPLAY','XDG_RUNTIME_DIR','XAUTHORITY','PULSE_SERVER']) if (process.env[name]) env[name] = process.env[name];
+  if (process.env.PULSE_SERVER) env.PULSE_SERVER = process.env.PULSE_SERVER;
   if (options.seconds > 0) env.PROFEXIT = String(options.seconds * 1000);
   if (options.testInput && /^[0-9]+:(?:left|right|up|down|enter|back)(?:,[0-9]+:(?:left|right|up|down|enter|back))*$/.test(options.testInput)) env.INJECT = options.testInput;
   if (options.caFile) { env.NODE_EXTRA_CA_CERTS = path.resolve(options.caFile); env.CURL_CA_BUNDLE = path.resolve(options.caFile); }

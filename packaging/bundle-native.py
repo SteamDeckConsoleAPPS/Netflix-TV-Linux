@@ -13,9 +13,35 @@ import urllib.request
 
 OUT = Path('/out')
 LIB = OUT / 'usr/lib/x86_64-linux-gnu'
-LIB.mkdir(parents=True, exist_ok=True)
 packages = set()
 excluded = set()
+
+# Keep the host's graphics client libraries together with its Mesa/vendor driver.
+# An old same-SONAME Wayland client can prevent a newer libEGL_mesa from loading.
+# AppImage's upstream exclusions document the same X11/XCB/Wayland boundary:
+# https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist
+HOST_LIBRARY_RE = re.compile(
+    r'^(?:ld-linux.*|'
+    r'lib(?:c|m|mvec|thread_db|BrokenLocale|pthread|dl|rt|resolv|util|anl|nss_[^.]*)\.so.*|'
+    r'lib(?:stdc\+\+|gcc_s|GL|GLX|EGL|GLESv[12]|GLdispatch|OpenGL|drm[^.]*|gbm|vulkan|cuda|nvidia[^.]*)\.so.*|'
+    r'lib(?:wayland-(?:client|server|egl|cursor)|X11(?:-xcb)?|xcb(?:-[^.]*)?|xkbcommon(?:-x11)?)\.so(?:\.\d+)*)$'
+)
+
+
+def is_host_library(name):
+    return bool(HOST_LIBRARY_RE.fullmatch(name))
+
+
+def bundle_dependency(source):
+    source = Path(source)
+    if is_host_library(source.name):
+        excluded.add(source.name)
+        return
+    target = LIB / source.name
+    if target.exists() and target.read_bytes() != source.resolve().read_bytes():
+        raise SystemExit('Conflicting library name: ' + source.name)
+    if not target.exists():
+        copy(source, target)
 
 
 def run(*args, **kwargs):
@@ -39,6 +65,7 @@ def copy(source, destination):
 
 
 def bundle_runtime():
+    LIB.mkdir(parents=True, exist_ok=True)
     for name in ['python3.10', 'ffmpeg', 'ffplay', 'fc-match', 'curl', 'openssl']:
         copy(shutil.which(name), OUT / 'usr/bin' / ('python3' if name == 'python3.10' else name))
     shutil.copytree('/usr/lib/python3.10', OUT / 'usr/lib/python3.10', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
@@ -62,24 +89,17 @@ def bundle_runtime():
 
     # Resolve userspace libraries from actual executables/extensions. GPU/GL and
     # glibc belong to the target system; copying a build machine's driver is unsafe.
-    never = re.compile(r'^(?:ld-linux.*|lib(?:c|m|mvec|thread_db|BrokenLocale|pthread|dl|rt|resolv|util|anl|nss_[^.]*)\.so.*|lib(?:stdc\+\+|gcc_s|GL|GLX|EGL|GLESv[12]|GLdispatch|OpenGL|drm[^.]*|gbm|vulkan|cuda|nvidia[^.]*)\.so.*)$')
     seeds = list((OUT / 'usr/bin').iterdir())
     seeds += list((OUT / 'usr/lib').rglob('*.so'))
-    seeds += [Path('/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0'), Path('/usr/lib/x86_64-linux-gnu/libstdc++.so.6')]
+    seeds += [Path('/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0'), Path('/usr/lib/x86_64-linux-gnu/libstdc++.so.6'), Path('/usr/lib/x86_64-linux-gnu/libGLESv2.so.2'), Path('/usr/lib/x86_64-linux-gnu/libEGL.so.1')]
     for executable in seeds:
+        if is_host_library(executable.name):
+            excluded.add(executable.name)
         result = subprocess.run(['ldd', str(executable)], capture_output=True, text=True)
         if 'not found' in result.stdout:
             raise SystemExit('Unresolved build dependency: ' + executable.name)
         for dependency in re.findall(r'(?:=>\s+|^\s*)(/[^\s]+)', result.stdout, re.M):
-            source = Path(dependency)
-            if never.match(source.name):
-                excluded.add(source.name)
-                continue
-            target = LIB / source.name
-            if target.exists() and target.read_bytes() != source.resolve().read_bytes():
-                raise SystemExit('Conflicting library name: ' + source.name)
-            if not target.exists():
-                copy(source, target)
+            bundle_dependency(dependency)
 
     inventory, sources = [], {}
     for package in sorted(packages):

@@ -63,6 +63,14 @@ p.write_text(json.dumps(data,indent=2)+'\n')
 PYABI
 mkdir -p "$APPDIR/opt/netflix-tv" "$APPDIR/usr/share/applications"
 for name in src config packaging; do cp -a "$ROOT/$name" "$APPDIR/opt/netflix-tv/"; done
+python3 - "$APPDIR/opt/netflix-tv" <<'PYCACHE'
+import pathlib,shutil,sys
+root=pathlib.Path(sys.argv[1])
+for directory in root.rglob('__pycache__'):
+    if directory.is_dir(): shutil.rmtree(directory)
+for pattern in ('*.pyc','*.pyo'):
+    for file in root.rglob(pattern): file.unlink()
+PYCACHE
 mkdir -p "$APPDIR/opt/netflix-tv/assets"
 cp -a "$ROOT/assets/probe" "$APPDIR/opt/netflix-tv/assets/"
 for name in LICENSE package.json README.md README.el.md CHANGELOG.md; do cp "$ROOT/$name" "$APPDIR/opt/netflix-tv/"; done
@@ -110,8 +118,12 @@ echo "70589cfd5e1cff7ccd6ac91c86c01be340b227285c5e200baa284e401eea2ca0  $SOURCES
 curl --fail --location --retry 3 --proto '=https' https://github.com/vasi/squashfuse/archive/0.5.2.tar.gz -o "$SOURCES/appimage/squashfuse-0.5.2.tar.gz"
 echo "db0238c5981dabbd80ee09ae15387f390091668ca060a7bc38047912491443d3  $SOURCES/appimage/squashfuse-0.5.2.tar.gz" | sha256sum -c -
 curl --fail --location --retry 3 --proto '=https' https://codeload.github.com/AppImage/appimagetool/tar.gz/11d54c9acc7f246df1398050a4b880314ac76862 -o "$SOURCES/appimage/appimagetool-11d54c9.tar.gz"
-cp -a "$ROOT/src/native" "$SOURCES/project-native/"
-cp -a "$ROOT/packaging" "$SOURCES/project-native/"
+python3 - "$ROOT" "$SOURCES/project-native" <<'PYCOPY'
+import pathlib,shutil,sys
+root,dest=map(pathlib.Path,sys.argv[1:])
+for source in (root/'src/native',root/'packaging'):
+    shutil.copytree(source,dest/source.name,ignore=shutil.ignore_patterns('__pycache__','*.pyc','*.pyo'))
+PYCOPY
 cp "$ROOT/LICENSE" "$SOURCES/project-native/"
 cat > "$SOURCES/REBUILD.txt" <<'EOF'
 Ubuntu dependencies: ubuntu-source-manifest.json identifies exact source package

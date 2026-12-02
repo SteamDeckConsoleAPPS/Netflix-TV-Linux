@@ -287,8 +287,9 @@ static void use_program(GLuint program){
     }
 }
 
+static int graphics_check_active=0, graphics_check_shader_failed=0;
 static GLuint compile(GLenum t,const char*s){ GLuint sh=glCreateShader(t); glShaderSource(sh,1,&s,0); glCompileShader(sh);
-    GLint ok; glGetShaderiv(sh,GL_COMPILE_STATUS,&ok); if(!ok){char l[1024]; glGetShaderInfoLog(sh,1024,0,l); fprintf(stderr,"shader: %s\n",l);} return sh; }
+    GLint ok; glGetShaderiv(sh,GL_COMPILE_STATUS,&ok); if(!ok){ if(graphics_check_active) graphics_check_shader_failed=1; else {char l[1024]; glGetShaderInfoLog(sh,1024,0,l); fprintf(stderr,"shader: %s\n",l);} } return sh; }
 static void gl_init(void){ GLuint vs=compile(GL_VERTEX_SHADER,VS),fs=compile(GL_FRAGMENT_SHADER,FS);
     prog=glCreateProgram(); glAttachShader(prog,vs); glAttachShader(prog,fs); glLinkProgram(prog);
     { GLuint tf=compile(GL_FRAGMENT_SHADER,TFS); tprog=glCreateProgram(); glAttachShader(tprog,vs); glAttachShader(tprog,tf); glLinkProgram(tprog);
@@ -304,6 +305,61 @@ static void gl_init(void){ GLuint vs=compile(GL_VERTEX_SHADER,VS),fs=compile(GL_
     glGenBuffers(1,&vbo); glBindBuffer(GL_ARRAY_BUFFER,vbo); glBufferData(GL_ARRAY_BUFFER,sizeof quad,quad,GL_STATIC_DRAW);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,0);
     glEnable(GL_BLEND); glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA); }
+
+/* A bounded, account-free check of the actual renderer, separate from the
+ * headless frame-protocol description returned by --capabilities. */
+static const char* graphics_backend(void){
+    const char* driver=SDL_GetCurrentVideoDriver();
+    static const char* allowed[]={"x11","wayland","offscreen","kmsdrm","dummy","cocoa","windows"};
+    if(driver) for(size_t i=0;i<sizeof allowed/sizeof allowed[0];i++) if(!strcmp(driver,allowed[i])) return allowed[i];
+    return "unknown";
+}
+static int check_graphics(void){
+    const char* code="SDL_INIT_FAILED";
+    const char* backend="unknown";
+    SDL_Window* window=NULL;
+    SDL_GLContext context=NULL;
+    graphics_check_active=1; graphics_check_shader_failed=0;
+    if(SDL_Init(SDL_INIT_VIDEO)!=0) goto finish;
+    backend=graphics_backend();
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0);
+    window=SDL_CreateWindow("Graphics check",SDL_WINDOWPOS_UNDEFINED,SDL_WINDOWPOS_UNDEFINED,64,64,SDL_WINDOW_OPENGL|SDL_WINDOW_HIDDEN);
+    if(!window){ code="WINDOW_CREATE_FAILED"; goto finish; }
+    context=SDL_GL_CreateContext(window);
+    if(!context){ code="GL_CONTEXT_FAILED"; goto finish; }
+    gl_init();
+    { const GLuint programs[]={prog,tprog,rprog};
+      for(size_t i=0;i<sizeof programs/sizeof programs[0];i++){
+          GLint linked=GL_FALSE; glGetProgramiv(programs[i],GL_LINK_STATUS,&linked);
+          if(!linked) graphics_check_shader_failed=1;
+      }
+    }
+    if(graphics_check_shader_failed){ code="GL_SHADER_FAILED"; goto finish; }
+    glViewport(0,0,64,64); glClearColor(0,0,0,1); glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog); glBindVertexArray(vao);
+    glUniform4f(uRect,0,0,64,64); glUniform2f(uView,64,64);
+    glUniform4f(uCUV,0,0,1,1); glUniform4f(uColor,0.25f,0.5f,0.75f,1);
+    glUniform1i(color_clips.count,0);
+    glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    { unsigned char pixel[4]={0}; const int expected[4]={64,128,191,255};
+      glReadPixels(32,32,1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel);
+      if(glGetError()!=GL_NO_ERROR){ code="GL_RENDER_FAILED"; goto finish; }
+      for(int i=0;i<4;i++) if(abs((int)pixel[i]-expected[i])>2){ code="GL_RENDER_FAILED"; goto finish; }
+    }
+    code="GRAPHICS_READY";
+finish:
+    if(context){
+        glDeleteProgram(prog); glDeleteProgram(tprog); glDeleteProgram(rprog);
+        glDeleteBuffers(1,&vbo); glDeleteVertexArrays(1,&vao);
+        SDL_GL_DeleteContext(context);
+    }
+    if(window) SDL_DestroyWindow(window);
+    SDL_Quit();
+    printf("{\"schemaVersion\":1,\"status\":\"%s\",\"code\":\"%s\",\"backend\":\"%s\"}\n",!strcmp(code,"GRAPHICS_READY")?"ready":"failed",code,backend);
+    return !strcmp(code,"GRAPHICS_READY")?0:70;
+}
 
 static int g_dw=0,g_dh=0;
 static int g_vidnow=0, g_vidinh=0;
@@ -422,6 +478,7 @@ static void splash_draw(int vw,int vh,double t){
 
 int main(int argc,char**argv){
     if(argc==2 && !strcmp(argv[1],"--capabilities")){ puts("{\"frameFormats\":[\"rgba\",\"i420\"],\"frameProtocol\":\"NTV1\",\"maxDimension\":8191}"); return 0; }
+    if(argc==2 && !strcmp(argv[1],"--check-graphics")) return check_graphics();
     char shot_request[PATH_MAX], shot_output[PATH_MAX];
     umask(0077);
     if (ntv_runtime_path(shot_request, sizeof shot_request, "screenshot.request") ||

@@ -15,6 +15,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const cp = require('child_process');
+const { watchViewerExit } = require('./viewer-exit.cjs');
+const { createPrivateFifos } = require('../core/private-fifo.cjs');
 const { parseRichText, prepareRichTextRequest } = require('../core/rich-text.cjs');
 const { prepareUiPreference } = require('./ui-preference.cjs');
 const { recordPlaybackRepresentations, recordPlaybackSelection } = require('../core/playback-metrics.cjs');
@@ -1154,7 +1156,7 @@ function syncHelper(){
   if (syncH!==null) return syncH||null;
   try {
     const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'p2sync-')); const rq=path.join(dir,'rq'), rs=path.join(dir,'rs');
-    cp.execFileSync('mkfifo',[rq,rs]);
+    createPrivateFifos([rq, rs]);
     const ch = cp.spawn('python3',[path.resolve(__dirname, '../native/imgtext.py'),'--fifo',rq,rs],{ stdio:['ignore','ignore','inherit'], detached:false }); ch.unref();
     const fw=fs.openSync(rq,'w'), fr=fs.openSync(rs,'r');
     process.on('exit',()=>{ try{ ch.kill(); }catch{} try{ fs.rmSync(dir,{recursive:true,force:true}); }catch{} });
@@ -1791,7 +1793,7 @@ function startViewer(){
   if (!fs.existsSync(bin)) { console.log('[viewer] binario nao encontrado, compile port2/renderer/scene_viewer.c'); return; }
 
   const KEYFIFO = (process.env.NETFLIX_TV_RUNTIME_DIR + '/gibbon_keys_') + String(SCENE_FILE).replace(/[^A-Za-z0-9]/g,'_');
-  try { if (!fs.existsSync(KEYFIFO)) cp.execFileSync('mkfifo', [KEYFIFO]); } catch(e){ console.log('[viewer] mkfifo falhou', e.message); }
+  try { if (!fs.existsSync(KEYFIFO)) createPrivateFifos([KEYFIFO]); } catch(e){ console.log('[viewer] mkfifo falhou', e.message); }
   try {
     const LK = KEYFIFO + '.host'; let other = 0;
     try { other = +fs.readFileSync(LK, 'utf8'); } catch {}
@@ -1814,7 +1816,7 @@ function startViewer(){
     const iv = setInterval(()=>{ try{ process.kill(attachPid, 0); }catch{ console.log('[viewer] janela fechada; encerrando runtime.'); process.exit(0); } }, 1000); iv.unref && 0;
   } else {
     viewerProc = cp.spawn('sh', ['-c', 'exec 3<>"$1"; shift; exec "$@" >&3', 'sh', KEYFIFO, bin, SCENE_FILE], { stdio:['ignore','ignore','inherit'], detached:true, env:Object.assign({}, process.env, { SPLASH_DIR: path.join(ASSETS, 'splash/animation'), WINDOW_STATE: path.join(DATA, 'window.txt') }) });
-    viewerProc.on('exit', ()=>{ console.log('[viewer] janela fechada; encerrando runtime.'); process.exit(0); });
+    watchViewerExit(viewerProc, { isRestarting:()=>Boolean(globalThis.__restarting), onExit:code=>process.exit(code) });
   }
   if (process.connected && typeof process.send === 'function' && viewerProc && viewerProc.pid > 1) process.send({ type:'netflix-tv-viewer', viewerPid:viewerProc.pid }, ()=>{});
   { let ib=''; const rs = fs.createReadStream(KEYFIFO, { flags:'r' }); rs.on('error', ()=>{}); rs.on('data', d=>{ ib+=d; let i; while((i=ib.indexOf('\n'))>=0){ const l=ib.slice(0,i); ib=ib.slice(i+1); const m=/^KEY (\S+) (\d) (\d)/.exec(l); if(m) dispatchKey(m[1], m[2]==='1', m[3]==='1'); else if(dispatchPointerLine(l)){} else if(/^TXT \d+/.test(l)) dispatchText(+l.slice(4)); else if(l) console.log('[viewer]', l); } }); }
