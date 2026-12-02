@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { probeNvdecHevc, videoProfilesFor } = require('../src/core/video-capabilities.cjs');
+const { probeNvdecHevc, probeSoftwareHevc, probeHevcForDecoder, videoProofFromEnvironment, videoProfilesFor } = require('../src/core/video-capabilities.cjs');
 
 function successful(_program, args, options) {
   assert.equal(_program, 'ffmpeg');
@@ -25,7 +25,7 @@ test('both bounded CUDA decodes are required for SDR level50 profile advertiseme
   let calls = 0;
   const proof = probeNvdecHevc({ runner(...args) { calls++; return successful(...args); } });
   assert.equal(calls, 2); assert.ok(Object.isFrozen(proof));
-  assert.deepEqual(proof, { schemaVersion: 1, hevcMain: true, hevcMain10: true, maxLevel: 50, reason: 'NVDEC_HEVC_VERIFIED' });
+  assert.deepEqual(proof, { schemaVersion: 1, decoder: 'nvdec', hevcMain: true, hevcMain10: true, maxLevel: 50, reason: 'NVDEC_HEVC_VERIFIED' });
   const profiles = videoProfilesFor('h264-hevc', proof);
   assert.equal(profiles.length, 17); assert.ok(Object.isFrozen(profiles));
   assert.ok(profiles.includes('hevc-main10-L50-dash-cenc'));
@@ -68,5 +68,40 @@ test('partial Main10 failure and incomplete external proof cannot enable HEVC mo
 });
 
 test('optional real NVDEC decode uses the bundled synthetic SDR fixtures', { skip: process.env.NETFLIX_TV_TEST_NVDEC !== '1' }, () => {
-  assert.deepEqual(probeNvdecHevc(), { schemaVersion: 1, hevcMain: true, hevcMain10: true, maxLevel: 50, reason: 'NVDEC_HEVC_VERIFIED' });
+  assert.deepEqual(probeNvdecHevc(), { schemaVersion: 1, decoder: 'nvdec', hevcMain: true, hevcMain10: true, maxLevel: 50, reason: 'NVDEC_HEVC_VERIFIED' });
+});
+
+function successfulSoftware(program, args, options) {
+  assert.equal(program,'ffmpeg');assert.equal(options.timeout,8000);assert.equal(options.maxBuffer,128*1024);assert.equal(options.killSignal,'SIGKILL');
+  assert.equal(args[args.indexOf('-hwaccel')+1],'none');assert.equal(args[args.indexOf('-c:v')+1],'hevc');assert.equal(args[args.indexOf('-vf')+1],'showinfo');
+  assert.equal(args[args.indexOf('-frames:v')+1],'2');assert.equal(args.includes('cuda'),false);assert.equal(args.includes('hevc_cuvid'),false);
+  const format=args[args.indexOf('-i')+1].includes('main10')?'yuv420p10le':'yuv420p';
+  return {status:0,signal:null,stdout:'frame=2\nprogress=end\n',stderr:'Stream #0:0 -> #0:0 (hevc (native) -> wrapped_avframe (native))\n[Parsed_showinfo_0 @ 0x1234] n: 0 pts:0 fmt:'+format+' cl:left s:3840x2160 i:P\n'};
+}
+test('software HEVC requires actual native8/10bit4K frames without hardware fallback', () => {
+  let calls=0;const proof=probeSoftwareHevc({runner(...args){calls++;return successfulSoftware(...args);}});
+  assert.equal(calls,2);assert.deepEqual(proof,{schemaVersion:1,decoder:'software',hevcMain:true,hevcMain10:true,maxLevel:50,reason:'SOFTWARE_HEVC_VERIFIED'});
+  assert.equal(videoProfilesFor('h264-hevc',proof).length,17);assert.ok(Object.isFrozen(proof));
+  assert.throws(()=>probeHevcForDecoder('vaapi'),{code:'VIDEO_DECODER_MODE'});
+});
+test('software proof rejects wrong bitdepth, hardware frames, missing progress and partial failures', () => {
+  for(const edit of [r=>{r.stderr=r.stderr.replace(/fmt:yuv420p(?:10le)?/,'fmt:nv12');},r=>{r.stderr=r.stderr.replace('hevc (native)','hevc (hevc_cuvid)');},r=>{r.stderr+='\n[graph input] w:3840 h:2160 pixfmt:cuda\n';},r=>{r.stdout='frame=0\nprogress=end\n';},r=>{r.stderr=r.stderr.replace('3840x2160','1920x1080');}]) {
+    const proof=probeSoftwareHevc({runner(...args){const result=successfulSoftware(...args);edit(result);return result;}});assert.equal(proof.maxLevel,null);
+    assert.throws(()=>videoProfilesFor('h264-hevc',proof),{code:'VIDEO_CAPABILITIES_UNVERIFIED'});
+  }
+  const partial=probeSoftwareHevc({runner(...args){const r=successfulSoftware(...args);if(args[1][args[1].indexOf('-i')+1].includes('main10'))r.status=1;return r;}});
+  assert.equal(partial.hevcMain,true);assert.equal(partial.hevcMain10,false);assert.equal(partial.maxLevel,null);
+  for(const [code,reason] of [['ENOENT','DECODER_UNAVAILABLE'],['ETIMEDOUT','PROBE_TIMEOUT'],['ENOBUFS','PROBE_OUTPUT_LIMIT']]) assert.equal(probeSoftwareHevc({runner:()=>({error:{code}})}).reason,reason);
+});
+test('host proof is tied to the selected verified decoder rather than GPU assumptions', () => {
+  for(const decoder of ['software','nvdec']) {
+    const env={NETFLIX_TV_VIDEO_DECODER:decoder,NETFLIX_TV_HEVC_DECODER_VERIFIED:decoder,NETFLIX_TV_HEVC_MAIN_VERIFIED:'1',NETFLIX_TV_HEVC_MAIN10_VERIFIED:'1'};
+    const proof=videoProofFromEnvironment(env);assert.equal(videoProfilesFor('h264-hevc',proof).length,17);assert.equal(proof.decoder,decoder);assert.ok(Object.isFrozen(proof));
+    assert.throws(()=>videoProfilesFor('h264-hevc',videoProofFromEnvironment({...env,NETFLIX_TV_HEVC_DECODER_VERIFIED:decoder==='software'?'nvdec':'software'})),{code:'VIDEO_CAPABILITIES_UNVERIFIED'});
+  }
+  assert.throws(()=>videoProfilesFor('h264-hevc',videoProofFromEnvironment({})),{code:'VIDEO_CAPABILITIES_UNVERIFIED'});
+  assert.throws(()=>videoProfilesFor('h264-hevc',{schemaVersion:1,hevcMain:true,hevcMain10:true,maxLevel:50}),{code:'VIDEO_CAPABILITIES_UNVERIFIED'});
+});
+test('optional real software decode uses only the owned clear SDR fixtures', {skip:process.env.NETFLIX_TV_TEST_SOFTWARE_HEVC!=='1'}, () => {
+  assert.deepEqual(probeSoftwareHevc(),{schemaVersion:1,decoder:'software',hevcMain:true,hevcMain10:true,maxLevel:50,reason:'SOFTWARE_HEVC_VERIFIED'});
 });

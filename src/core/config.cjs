@@ -26,7 +26,6 @@ function validateConfig(value, directory = process.cwd()) {
     if (typeof value[key] !== 'string' || !value[key] || value[key].includes('\0')) fail('INVALID_CONFIG', `Invalid ${key}.`);
     result[key] = path.resolve(directory, value[key]);
   }
-  if (result.videoCodecs === 'h264-hevc' && result.videoDecoder !== 'nvdec') fail('INVALID_CONFIG', 'Experimental HEVC requires the explicit nvdec decoder setting.');
   return result;
 }
 function readConfig(file) {

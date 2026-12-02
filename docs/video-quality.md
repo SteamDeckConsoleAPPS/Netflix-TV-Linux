@@ -40,14 +40,14 @@ The protected-title path remains separate: the CDM decodes H.264 to system-memor
 The default settings preserve the legacy RGBA path and H.264 profiles. New options are explicit:
 
 ```sh
-npm start -- --video-decoder nvdec --frame-format i420 --video-codecs h264-hevc
+npm start -- --video-decoder software --frame-format i420 --video-codecs h264-hevc
 ```
 
 These require a viewer rebuilt from the matching source and the usual externally supplied TV assets. The launcher checks the viewer's `NTV1` capabilities before sending I420 frames. An older viewer is rejected rather than being sent an unreadable frame format.
 
 - `--frame-format i420` sends CDM-produced eight-bit Y/U/V planes directly to the GLES shader. It removes the FFmpeg YUV-to-RGBA conversion for this path while retaining timing and queue bounds. The explicit BT.601 limited-range fallback matches the legacy conversion; it is not HDR signaling.
 - `--video-decoder nvdec` tries the forced NVIDIA decoder on supported compressed MP4 video. Already-decoded CDM frames remain a separate path. A failed hardware attempt may fall back to software once before any output frame, without replaying partially displayed video.
-- `--video-codecs h264-hevc` requires the explicit NVDEC setting and successful real 4K Main/Main10 decoder probes at startup. The probes use the repository's tiny, locally generated black-frame fixtures, exact fixture digests, bounded time/output and no software fallback. Success permits SDR HEVC Main/Main10 profiles through level 5.0. No level 5.1, PRK, Dolby Vision or HDR profiles are added.
+- `--video-codecs h264-hevc` requires successful actual 4K Main/Main10 clear-media probes for the selected decoder at startup. Software mode forces the native FFmpeg HEVC decoder with hardware acceleration disabled; explicit NVDEC mode requires CUDA frames with no software fallback in its probe. Both use the tiny owned fixtures, exact digests and bounded time/output. Success permits only SDR HEVC Main/Main10 profiles through level 5.0; it does not establish real-time performance, protected playback or UHD authorization. No level 5.1, PRK, Dolby Vision, HDR or VAAPI capability is advertised.
 
 The original NRDJS reads native `videoProfiles` into the manifest request and independently builds its output-protection descriptor. The experimental mode preserves the real HDCP-zero/no-engaged-output descriptor and the original license/LDL limits. Decoder support and protected-content authorization remain separate. A denied CDM operation must fail rather than forwarding encrypted bytes to another decoder.
 

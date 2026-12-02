@@ -23,7 +23,7 @@ function prepareCompatibility(options) {
   const videoDecoder = options.videoDecoder || 'software', frameFormat = options.frameFormat || 'rgba';
   if (!['software', 'nvdec'].includes(videoDecoder) || !['rgba', 'i420'].includes(frameFormat)) fail('INVALID_CONFIG', 'Invalid video decoder or frame format.');
   const videoCodecs = options.videoCodecs || 'h264';
-  if (!['h264', 'h264-hevc'].includes(videoCodecs) || (videoCodecs === 'h264-hevc' && videoDecoder !== 'nvdec')) fail('INVALID_CONFIG', 'Experimental HEVC requires the explicit nvdec decoder setting.');
+  if (!['h264', 'h264-hevc'].includes(videoCodecs)) fail('INVALID_CONFIG', 'Invalid video codec selection.');
   for (const relative of [`tvui/apps/gibbontvui/${build}/release/darwinBootstrap.js`, 'boot/upgrade_policy.json', 'boot/nonmember_policy.txt']) {
     const file = path.join(assets, relative); const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink()) fail('MISSING_ASSETS', 'Required external UI or boot configuration is missing.');
@@ -37,8 +37,8 @@ function prepareCompatibility(options) {
   }
   let codecProbe;
   if (videoCodecs === 'h264-hevc') {
-    codecProbe = require('./video-capabilities.cjs').probeNvdecHevc();
-    if (!codecProbe.hevcMain || !codecProbe.hevcMain10 || codecProbe.maxLevel !== 50) fail('HEVC_DECODER_UNAVAILABLE', 'The requested HEVC decoder did not pass its actual 4K decode probes. Select h264 to continue.');
+    codecProbe = require('./video-capabilities.cjs').probeHevcForDecoder(videoDecoder);
+    if (codecProbe.schemaVersion !== 1 || codecProbe.decoder !== videoDecoder || codecProbe.hevcMain !== true || codecProbe.hevcMain10 !== true || codecProbe.maxLevel !== 50) fail('HEVC_DECODER_UNAVAILABLE', 'The requested HEVC decoder did not pass its actual 4K decode probes. Select h264 to continue.');
   }
   const paths = appPaths();
   const data = ensurePrivateDirectory(path.join(paths.data, 'profiles', options.profile || 'default'));
@@ -64,6 +64,7 @@ function prepareCompatibility(options) {
     NETFLIX_TV_BUILD_ID: build, NETFLIX_TV_UI_MODE: uiMode, TMPDIR: runtime, CDM_SOCK: path.join(runtime, 'cdm.sock'),
     NETFLIX_TV_VIDEO_DECODER: videoDecoder, NETFLIX_TV_FRAME_FORMAT: frameFormat,
     NETFLIX_TV_VIDEO_CODECS: videoCodecs,
+    NETFLIX_TV_HEVC_DECODER_VERIFIED: codecProbe?.decoder || '',
     NETFLIX_TV_HEVC_MAIN_VERIFIED: codecProbe?.hevcMain ? '1' : '0',
     NETFLIX_TV_HEVC_MAIN10_VERIFIED: codecProbe?.hevcMain10 ? '1' : '0',
     JAR_FILE: path.join(data, 'cookies.json'), SCENE_FILE: path.join(runtime, 'scene.txt'),

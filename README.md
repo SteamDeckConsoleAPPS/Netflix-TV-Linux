@@ -109,7 +109,7 @@ The window stays open until closed. The defaults remain **H.264**, **software de
 | `--ca-file /absolute/path/to/public-ca.pem` | Use an application-specific public CA bundle while retaining certificate and hostname verification. |
 | `--seconds 25` | Bound a development run to 25 seconds. |
 
-`--video-decoder nvdec` and `--video-codecs h264-hevc` are research options. Local hardware decoder probes have passed, but protected HEVC playback has failed in testing. **Use H.264 for the current working playback path.**
+`--video-codecs h264-hevc` is experimental and probes the selected software or explicit NVDEC decoder before advertising HEVC profiles. The HEVC preview uses software decoding by default and does not require NVIDIA hardware. Short protected 1080p HEVC tests decoded frames before a later initialization failure; sustained playback and Netflix 4K remain unverified. **Use H.264 for the current working playback path.** See [HEVC preview status](docs/hevc-experimental.md).
 
 An existing compatible runtime tree can be imported with `scripts/import-runtime-assets.py`. It expects the supported `tvui/` and `port2/` source layout, creates a new private asset set, and returns its `assetsDir`; existing sets are left unchanged. Inspect the available arguments with:
 

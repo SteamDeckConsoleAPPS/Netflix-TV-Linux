@@ -4,6 +4,7 @@ const { sourceTimeRange, qualityTelemetry } = require('./media-quality.cjs');
 const { STREAMING_POOL_BYTES, createMediaBufferBudget } = require('../core/media-budget.cjs');
 const { mediaPerformance } = require('./media-performance.cjs');
 const { mediaFailureReporter } = require('./media-failure.cjs');
+const { cdmDecryptFailureReporter, cdmInitFailureReporter } = require('./cdm-decrypt-diagnostic.cjs');
 const { MAX_PAYLOAD_BYTES, frameLayout, cdmI420Frames, writeVideoFrame, ffmpegVideoPlan, decoderTelemetry, mp4VideoMetadata, fragmentSampleDescriptions, mp4MediaFacts, decodeFailureReporter } = require('./video-output.cjs');
 const DUMP = process.env.MEDIADUMP || null;
 if (DUMP) fs.mkdirSync(DUMP, { recursive: true });
@@ -207,6 +208,8 @@ module.exports = function make(ctx) {
     const reportDecoder = decoderTelemetry(process.env.NETFLIX_TV_RUNTIME_DIR, index);
     const reportDecodeFailure = decodeFailureReporter(process.env.NETFLIX_TV_RUNTIME_DIR, index);
     const reportPipelineFailure = mediaFailureReporter(process.env.NETFLIX_TV_RUNTIME_DIR, index);
+    const reportDecryptFailure = cdmDecryptFailureReporter(process.env.NETFLIX_TV_RUNTIME_DIR, index);
+    const reportInitFailure = cdmInitFailureReporter(process.env.NETFLIX_TV_RUNTIME_DIR, index);
     const directI420 = process.env.NETFLIX_TV_FRAME_FORMAT === 'i420';
     const requestedDecoder = process.env.NETFLIX_TV_VIDEO_DECODER === 'nvdec' ? 'nvdec' : 'software';
     if (process.env.MEDIALOG) setInterval(() => { const q = pr.st; if (q.in) { const sec = (Date.now() - q.t0) / 1000; mlog('vid-stats', 'dec_fps=' + (q.in / sec).toFixed(1), 'show_fps=' + (q.shown / sec).toFixed(1), 'drop=' + q.drop, 'reanc=' + q.reanchor, 'lagMax=' + Math.round(q.lagMax) + 'ms', 'fila=' + pr.q.length); pr.st = { in: 0, shown: 0, drop: 0, reanchor: 0, lagMax: 0, t0: Date.now() }; } }, 2000).unref();
@@ -331,6 +334,7 @@ module.exports = function make(ctx) {
       }
 
       const trackKey = 'p' + index + '-b' + b.id; let busy = false, again = false;
+      let decryptFragmentOrdinal = 0, encryptedInitOrdinal = 0;
       const cdmb = () => require('./cdmbridge.cjs');
       c.pump = async () => {
         if (dead) return; if (busy) { again = true; return; } busy = true;
@@ -347,7 +351,7 @@ module.exports = function make(ctx) {
                 const enc = data.indexOf('encv') > 0 || data.indexOf('enca') > 0; let d = data;
                 mlog('init buf', b.id, b.type, 'bytes', data.length, 'enc', enc, ['encv','enca','avc1','avc3','hvc1','mp4a','ec-3','sinf','pssh','tenc','senc'].filter(x => data.indexOf(x) > 0).join(','));
                 let raw = null;
-                if (enc) { const r = await cdmb().call(cdmb().OP.SET_INIT, [trackKey, data]); if (r.status === 0) { d = r.rets[0]; const dim = r.rets[2] ? String(r.rets[2]) : ''; if (kind === 'video' && dim) { const m = dim.split('x'); raw = { w: +m[0], h: +m[1] }; } } else mlog('SET_INIT falhou', String(r.rets[0])); }
+                if (enc) { const initOrdinal = ++encryptedInitOrdinal; const r = await cdmb().call(cdmb().OP.SET_INIT, [trackKey, data]); if (r.status === 0) { d = r.rets[0]; const dim = r.rets[2] ? String(r.rets[2]) : ''; if (kind === 'video' && dim) { const m = dim.split('x'); raw = { w: +m[0], h: +m[1] }; } } else { reportInitFailure(r.rets && r.rets[0], { trackKind: kind, playerIndex: index, initOrdinal, ipcStatus: r.status }); mlog('SET_INIT falhou', String(r.rets[0])); } }
                 if (kind === 'video') { (globalThis.__vidProt = globalThis.__vidProt || {})[index] = !!raw; }   // protegido <=> o CDM decodificou (cada init novo decide; open/swim nao zeram)   // reproducao de titulo (DRM): o video fica inteiro (com barras), so o billboard recorta a faixa preta do topo
                 if (dead) break;
                 if (raw) frameLayout(raw.w, raw.h, directI420 ? 'i420' : 'rgba');
@@ -399,7 +403,7 @@ module.exports = function make(ctx) {
                   if (fi) mlog('vdec-frag', 'samples=' + fi.samples, 'frames=' + gotN, 'tfdt=' + fi.tfdt, 'ts=' + sg.ts, 'dur=' + (fi.samples / (sg.fps || fps())).toFixed(3) + 's', 'perdidos=' + (fi.samples - gotN));
                 } else {
                   phase = 'SOURCE_ENQUEUE';
-                  if (sg.enc) { const r = await cdmb().call(cdmb().OP.DECRYPT, [trackKey, data]); if (dead) break; if (r.status === 0) d = r.rets[0]; else { failChain('CDM_DECRYPT_FAILED', sg); break; } }
+                  if (sg.enc) { const fragmentOrdinal = ++decryptFragmentOrdinal; const r = await cdmb().call(cdmb().OP.DECRYPT, [trackKey, data]); if (dead) break; if (r.status === 0) d = r.rets[0]; else { reportDecryptFailure(r.rets && r.rets[0], { trackKind: kind, playerIndex: index, fragmentOrdinal }); failChain('CDM_DECRYPT_FAILED', sg); break; } }
                   sg.chunks.push(fixSdi(d, sg.sampleDescriptionCount));
                 }
               }

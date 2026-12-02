@@ -69,6 +69,37 @@ test('decoder options are explicit and cannot inject arbitrary commands or nativ
   assert.equal(args.videoDecoder, 'nvdec'); assert.equal(args.frameFormat, 'i420');
   assert.throws(() => parseArgs(['--video-decoder', 'nvdec; command']), { code: 'INVALID_CONFIG' });
   assert.throws(() => parseArgs(['--frame-format', 'hardware-secure']), { code: 'INVALID_CONFIG' });
-  assert.throws(() => parseArgs(['--video-codecs', 'h264-hevc']), { code: 'INVALID_CONFIG' });
+  assert.equal(parseArgs(['--video-codecs', 'h264-hevc']).videoDecoder, 'software');
   assert.equal(parseArgs(['--video-codecs', 'h264-hevc', '--video-decoder', 'nvdec']).videoCodecs, 'h264-hevc');
+});
+
+test('HEVC launch probes the selected software or NVDEC decoder and records its identity', t => {
+  const capabilities=require('../src/core/video-capabilities.cjs'),original=capabilities.probeHevcForDecoder;
+  t.after(()=>{capabilities.probeHevcForDecoder=original;});
+  const f=fixture(t),calls=[];
+  capabilities.probeHevcForDecoder=decoder=>{calls.push(decoder);return {schemaVersion:1,decoder,hevcMain:true,hevcMain10:true,maxLevel:50,reason:decoder==='software'?'SOFTWARE_HEVC_VERIFIED':'NVDEC_HEVC_VERIFIED'};};
+  for(const decoder of ['software','nvdec']) {
+    const plan=prepareCompatibility({assetsDir:f.assets,nativeDir:f.native,videoCodecs:'h264-hevc',videoDecoder:decoder});
+    t.after(()=>fs.rmSync(plan.env.NETFLIX_TV_FRAME_DIR,{recursive:true,force:true}));
+    assert.equal(plan.env.NETFLIX_TV_HEVC_DECODER_VERIFIED,decoder);assert.equal(plan.env.NETFLIX_TV_VIDEO_DECODER,decoder);
+    const report=JSON.parse(fs.readFileSync(path.join(plan.runtimeDirectory,'video-capabilities.json'),'utf8'));
+    assert.equal(report.codecProbe.decoder,decoder);assert.equal(report.protectedOutputVerified,false);
+  }
+  assert.deepEqual(calls,['software','nvdec']);
+  capabilities.probeHevcForDecoder=()=>{throw Error('Default H264 must not probe');};
+  const defaultPlan=prepareCompatibility({assetsDir:f.assets,nativeDir:f.native});t.after(()=>fs.rmSync(defaultPlan.env.NETFLIX_TV_FRAME_DIR,{recursive:true,force:true}));
+  assert.equal(defaultPlan.env.NETFLIX_TV_HEVC_DECODER_VERIFIED,'');assert.equal(defaultPlan.env.NETFLIX_TV_VIDEO_CODECS,'h264');
+});
+test('failed software HEVC proof prevents extended startup', t => {
+  const capabilities=require('../src/core/video-capabilities.cjs'),original=capabilities.probeHevcForDecoder;
+  t.after(()=>{capabilities.probeHevcForDecoder=original;});const f=fixture(t);
+  for(const proof of [
+    {schemaVersion:1,decoder:'software',hevcMain:true,hevcMain10:false,maxLevel:null},
+    {schemaVersion:1,decoder:'nvdec',hevcMain:true,hevcMain10:true,maxLevel:50},
+    {schemaVersion:2,decoder:'software',hevcMain:true,hevcMain10:true,maxLevel:50},
+    {schemaVersion:1,decoder:'software',hevcMain:'1',hevcMain10:true,maxLevel:50}
+  ]) {
+    capabilities.probeHevcForDecoder=()=>proof;
+    assert.throws(()=>prepareCompatibility({assetsDir:f.assets,nativeDir:f.native,videoCodecs:'h264-hevc',videoDecoder:'software'}),{code:'HEVC_DECODER_UNAVAILABLE'});
+  }
 });

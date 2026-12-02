@@ -20,12 +20,8 @@ const { prepareUiPreference } = require('./ui-preference.cjs');
 const { recordPlaybackRepresentations, recordPlaybackSelection } = require('../core/playback-metrics.cjs');
 const { STREAMING_POOL_BYTES, LEGACY_POOL_BYTES } = require('../core/media-budget.cjs');
 const { instrumentBufferPolicy, createBufferPolicyTelemetry } = require('./buffer-policy.cjs');
-const VIDEO_PROFILES = require('../core/video-capabilities.cjs').videoProfilesFor(process.env.NETFLIX_TV_VIDEO_CODECS || 'h264', {
-  schemaVersion: 1,
-  hevcMain: process.env.NETFLIX_TV_HEVC_MAIN_VERIFIED === '1',
-  hevcMain10: process.env.NETFLIX_TV_HEVC_MAIN10_VERIFIED === '1',
-  maxLevel: process.env.NETFLIX_TV_HEVC_MAIN_VERIFIED === '1' && process.env.NETFLIX_TV_HEVC_MAIN10_VERIFIED === '1' ? 50 : null,
-});
+const { videoProfilesFor, videoProofFromEnvironment } = require('../core/video-capabilities.cjs');
+const VIDEO_PROFILES = videoProfilesFor(process.env.NETFLIX_TV_VIDEO_CODECS || 'h264', videoProofFromEnvironment());
 const { instrumentMediaOffers, instrumentMediaSelection } = require('./media-offers.cjs');
 const { createScriptAssets, expectedDigest } = require('../core/script-assets.cjs');
 const { decodeHttpContent } = require('../core/http-content.cjs');

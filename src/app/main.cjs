@@ -13,7 +13,7 @@ const HELP = `Netflix TV/Console App for Linux — development runtime\n\nUsage:
   --ui-mode MODE             service (default) or guarded modern TV navigation
   --video-decoder MODE       software (default) or try nvdec for compressed video
   --frame-format FORMAT      rgba (default) or i420 GPU conversion for CDM frames
-  --video-codecs SET         h264 (default) or experimental h264-hevc with NVDEC probe
+  --video-codecs SET         h264 (default) or experimental h264-hevc with actual decoder probes
   --diagnostic               Use the separate native-contract diagnostic engine
   --screenshot FILE          Capture the actual native window to a private PPM
   --snapshot-frames N        Native frame capture delay (default 900)
