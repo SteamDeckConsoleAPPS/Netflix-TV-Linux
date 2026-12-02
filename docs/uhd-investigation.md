@@ -90,6 +90,30 @@ The process exited successfully, produced no stderr and left no runtime files. T
 
 Candidate SHA-256: `9179777481724c0082258cff51a068a85a7d7a9ca4b247c301f0412173fcf3a4`. Eight synthetic interface tests passed, including every current key-status enum, an unknown enum, delayed callbacks, rejected promises, incorrect callbacks, bounded timeouts and a blocked library call. Nine existing native runtime tests also passed. Synthetic fixtures did not load a real CDM or media; the single isolated result above is recorded separately.
 
+## Follow-up: callback delivery, full policy matrix and software identity
+
+A separate offline experiment exposed a measurement race: initialization can queue an output-protection callback, and a policy-only process can finish before that callback runs. The diagnostic now waits for bounded host-task barriers after initialization and after each policy, and records requested queries, delivered callbacks and protection-enable requests. These are callback counts, not physical-link verification.
+
+The follow-up used a separate test-only copy, fresh private directories and network namespaces. No playback binary, account configuration, Netflix session or license was changed.
+
+| Isolated test | Observed result |
+| --- | --- |
+| Existing software initialization; output query reports failure | No-minimum policy usable; every minimum from HDCP 1.0 through 2.3 output-restricted |
+| Same initialization; simulated successful HDMI plus generic HDCP callback | Same results; one host query and one delivered callback |
+| Hardware-secure codecs requested in a fresh nonpersistent instance | Initialization failed; no policy or media test followed |
+
+The generic [Host_10 protection bit](https://chromium.googlesource.com/chromium/cdm/+/main/content_decryption_module.h) carries no HDCP version. The experiment therefore cannot describe its simulated input as verified 2.2. It shows that this input did not change the CDM's result, including for lower requested versions. The single query may be initialization/cached status; callback counts do not disclose the proprietary CDM's internal decision. Failed hardware-secure initialization in this instance does not identify a security level or establish a universal platform limit.
+
+The application asset and installed Chrome library are byte-identical Widevine **4.10.3112.0**, SHA-256 `cd250e8177183add7029ccc3057217b978779f9c7af800c45083f3cc0139020e`. Eight copies found within the inspected software locations had that same identity. The matching manifest advertises module 4, interface 10, host versions 10/11, and VP8/VP9/H.264/AV1 codecs. HEVC is absent from that decoder advertisement; this alone does not determine authorization of the separate generic-decrypt operation.
+
+A credential-free metadata-only check against Google's official component-update service returned `noupdate` for 4.10.3112.0. A separate zero-version query offered the same version for the selected stable Linux x86_64 profile. No component was downloaded or installed. This scopes the finding to that public update profile and time; staged/private cohorts remain unknown. The request protocol is documented in [Chromium's Omaha 3.1 specification](https://chromium.googlesource.com/chromium/src/+/main/docs/updater/protocol_3_1.md).
+
+The diagnostic synchronization change passed **11 synthetic policy tests and 9 native-runtime tests**. The regressions cover initialization-time queries, callbacks queued after synchronous policy resolution, and a blocked callback deadline. Barriers cover previously queued work, not future timer activity.
+
+The updated tracked-source diagnostic was then checked with the real CDM in a separate network-isolated process. It reported one output query, one delivered callback and three completed barriers; None remained usable and 2.2 remained output-restricted. It exited with code 0, no stderr and an empty private runtime directory. Candidate SHA-256: `3a4bd2bf43eaf80db944ffacd1b86e0bf078381b69a5f53bcbd1ee576a21839a`. Evidence: `ev_2b1d1ed5f2ef5286ef733642c8e7024d5acfc04514a7f5f35d5e88b11f8445c6`. One transient process lacked readable environment metadata during capture; its exact PID was absent in the subsequent cleanup check.
+
+No title entitlement, protected HEVC decoding or UHD playback was established by these offline checks. The production 1080p path remains unchanged.
+
 ## Next steps and acceptance criteria
 
 1. Keep failed/unknown output-protection reporting and the measured restricted result visible. No further profile or UI flag changes are justified by this diagnostic.
@@ -97,7 +121,7 @@ Candidate SHA-256: `9179777481724c0082258cff51a068a85a7d7a9ca4b247c301f0412173fc
 3. Treat protected HEVC support as a separate supported-interface requirement. A working clear NVDEC decoder and a hypothetical policy query do not implement protected codec integration or hardware-secure video buffers.
 4. Only after a supported protected-media path exists, compare the offer, selected representation and actual decoded dimensions in one controlled playback run. Require actual 3840 × 2160 decoded frames; badges, a 4K window, codec advertisements and upscaling are insufficient.
 
-This investigation does not change HDCP values, panel classification, decoder levels, license/LDL limits or service feature flags. It adds no claim that an unauthorized representation can be made available by changing those values.
+The production playback path does not change HDCP values, panel classification, decoder levels, license/LDL limits or service feature flags. The separate offline callback simulation above was confined to a test-only executable. It adds no claim that an unauthorized representation can be made available by changing those values.
 
 ## Static evidence anchors
 

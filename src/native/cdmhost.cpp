@@ -21,6 +21,7 @@
 #include <thread>
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <algorithm>
 #include <csignal>
 
@@ -36,6 +37,10 @@ static cdm::ContentDecryptionModule_10* g_cdm = nullptr;
 static std::mutex g_cdm_mx;
 static std::mutex g_st_mx;
 static std::condition_variable g_cv;
+// Probe-only observations, guarded by g_st_mx. A request is not evidence that
+// its queued callback reached the CDM or that output protection is available.
+struct OutputProtectionCounts { uint64_t queries = 0, delivered = 0, enableRequests = 0; };
+static OutputProtectionCounts g_probe_output_counts;
 struct Prom {
     bool done = false, ok = false, has_key_status = false, has_exception = false;
     uint32_t key_status = 0, exception = 0;
@@ -70,6 +75,16 @@ static std::condition_variable g_tm_cv;
 static std::vector<Timer> g_timers;
 static std::deque<std::function<void()>> g_tasks;
 static void post_task(std::function<void()> f) { { std::lock_guard<std::mutex> l(g_tm_mx); g_tasks.push_back(std::move(f)); } g_tm_cv.notify_all(); }
+static bool policy_host_task_barrier(int timeout_ms) {
+    // Keep completion alive if a blocked library call outlives this bounded wait.
+    auto completed = std::make_shared<bool>(false);
+    post_task([completed]() {
+        std::lock_guard<std::mutex> lock(g_st_mx);
+        *completed = true; g_cv.notify_all();
+    });
+    std::unique_lock<std::mutex> lock(g_st_mx);
+    return g_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return *completed; });
+}
 static void timer_thread() {
     for (;;) {
         std::function<void()> task; void* tctx = nullptr; bool have_t = false;
@@ -202,10 +217,16 @@ class Host : public cdm::Host_10 {
     void OnExpirationChange(const char* sid, uint32_t sn, cdm::Time t) override { LOG("SESSION_EXPIRATION_CHANGED"); }
     void OnSessionClosed(const char* sid, uint32_t length) override { std::lock_guard<std::mutex> lock(g_st_mx); g_key_states.erase(std::string(sid, length)); }
     void SendPlatformChallenge(const char*, uint32_t, const char*, uint32_t) override {}
-    void EnableOutputProtection(uint32_t) override {}
+    void EnableOutputProtection(uint32_t) override {
+        if (g_policy_probe) { std::lock_guard<std::mutex> lock(g_st_mx); ++g_probe_output_counts.enableRequests; }
+    }
     void QueryOutputProtectionStatus() override {
+        if (g_policy_probe) { std::lock_guard<std::mutex> lock(g_st_mx); ++g_probe_output_counts.queries; }
         post_task([]() {
-            if (g_cdm) g_cdm->OnQueryOutputProtectionStatus(cdm::kQueryFailed, 0, 0);
+            if (g_cdm) {
+                g_cdm->OnQueryOutputProtectionStatus(cdm::kQueryFailed, 0, 0);
+                if (g_policy_probe) { std::lock_guard<std::mutex> lock(g_st_mx); ++g_probe_output_counts.delivered; }
+            }
         });
     }
 
@@ -592,6 +613,9 @@ static int policy_probe_main(int argc, char** argv) {
         }
         if (!g_init_ok) { rmdir(store); return policy_probe_error("INITIALIZATION_FAILED", 1); }
     }
+    if (!policy_host_task_barrier(1000)) {
+        rmdir(store); return policy_probe_error("HOST_TASK_BARRIER_TIMEOUT", 124);
+    }
     struct Result { bool completed = false; Prom promise; } results[2];
     const cdm::HdcpVersion policies[] = { cdm::kHdcpVersionNone, cdm::kHdcpVersion2_2 };
     for (unsigned index = 0; index < 2; index++) {
@@ -606,8 +630,16 @@ static int policy_probe_main(int argc, char** argv) {
             std::lock_guard<std::mutex> lock(g_st_mx);
             g_proms.erase(id);
         }
+        // A synchronous promise result can still leave an output query queued.
+        // Deliver that work before issuing the next policy or printing results.
+        if (!policy_host_task_barrier(1000)) {
+            rmdir(store); return policy_probe_error("HOST_TASK_BARRIER_TIMEOUT", 124);
+        }
     }
-    printf("{\"schemaVersion\":1,\"diagnostic\":\"CDM_POLICY_PROBE\",\"hardwareSecureCodecs\":false,\"persistentState\":false,\"outputProtectionVerified\":false,\"policies\":[");
+    OutputProtectionCounts counts;
+    { std::lock_guard<std::mutex> lock(g_st_mx); counts = g_probe_output_counts; }
+    printf("{\"schemaVersion\":1,\"diagnostic\":\"CDM_POLICY_PROBE\",\"hardwareSecureCodecs\":false,\"persistentState\":false,\"outputProtectionVerified\":false,\"outputProtectionQueries\":%llu,\"outputProtectionCallbacksDelivered\":%llu,\"outputProtectionEnableRequests\":%llu,\"hostTaskBarriersCompleted\":3,\"policies\":[",
+           (unsigned long long)counts.queries, (unsigned long long)counts.delivered, (unsigned long long)counts.enableRequests);
     int exit_code = 0;
     for (unsigned index = 0; index < 2; index++) {
         const auto& result = results[index];

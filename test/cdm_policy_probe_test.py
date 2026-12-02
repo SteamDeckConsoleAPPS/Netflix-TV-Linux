@@ -19,6 +19,8 @@ FAKE_CDM = r'''
 static cdm::Host_10* host;
 static uint32_t pending;
 static bool restricted;
+static unsigned init_queries_delivered;
+static unsigned resolved_queries_delivered;
 static bool mode(const char* value) {
     const char* setting = getenv("TEST_POLICY_MODE");
     return setting && !strcmp(setting, value);
@@ -29,11 +31,17 @@ public:
         if (distinctive || persistent || secure || host->CreateFileIO(nullptr)) _exit(91);
         if (mode("init-timeout")) return;
         host->OnInitialized(!mode("init-failed"));
+        if (mode("init-output-query") || mode("init-output-query-blocked")) {
+            host->EnableOutputProtection(cdm::kProtectionHDCP);
+            host->QueryOutputProtectionStatus();
+        }
     }
     void GetStatusForPolicy(uint32_t id, const cdm::Policy& policy) override {
         if (policy.min_hdcp_version != cdm::kHdcpVersionNone && policy.min_hdcp_version != cdm::kHdcpVersion2_2) _exit(92);
         if (mode("timeout")) return;
         if (mode("blocked-call")) { for (;;) sleep(1); }
+        if (mode("init-output-query") && init_queries_delivered != 1) _exit(97);
+        if (mode("resolved-output-query") && policy.min_hdcp_version == cdm::kHdcpVersion2_2 && resolved_queries_delivered != 1) _exit(98);
         if (mode("rejected")) {
             host->OnRejectPromise(id, cdm::kExceptionNotSupportedError, 123456,
                                  "private-untrusted-message", 25); return;
@@ -53,9 +61,15 @@ public:
                 host->OnResolveKeyStatusPromise(id, (cdm::KeyStatus)status);
             }).detach();
         } else host->OnResolveKeyStatusPromise(id, (cdm::KeyStatus)status);
+        if (mode("resolved-output-query")) host->QueryOutputProtectionStatus();
     }
     void OnQueryOutputProtectionStatus(cdm::QueryResult result, uint32_t links, uint32_t protection) override {
         if (result != cdm::kQueryFailed || links || protection) _exit(93);
+        if (mode("init-output-query-blocked")) { for (;;) sleep(1); }
+        if (mode("init-output-query")) { ++init_queries_delivered; return; }
+        if (mode("resolved-output-query")) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20)); ++resolved_queries_delivered; return;
+        }
         host->OnResolveKeyStatusPromise(pending, restricted ? cdm::kOutputRestricted : cdm::kUsable);
     }
     void OnStorageId(uint32_t, const uint8_t*, uint32_t) override { _exit(94); }
@@ -145,6 +159,10 @@ class PolicyProbeTests(unittest.TestCase):
         self.assertFalse(report['hardwareSecureCodecs'])
         self.assertFalse(report['persistentState'])
         self.assertFalse(report['outputProtectionVerified'])
+        self.assertEqual(report['outputProtectionQueries'], 0)
+        self.assertEqual(report['outputProtectionCallbacksDelivered'], 0)
+        self.assertEqual(report['outputProtectionEnableRequests'], 0)
+        self.assertEqual(report['hostTaskBarriersCompleted'], 3)
         self.assertEqual([(p['minimumHdcpVersion'], p['keyStatus'], p['keyStatusName'])
                           for p in report['policies']],
                          [('none', 0, 'usable'), ('2.2', 3, 'output-restricted')])
@@ -165,6 +183,31 @@ class PolicyProbeTests(unittest.TestCase):
                 result, report = self.run_probe(mode)
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual([p['keyStatus'] for p in report['policies']], [0, 3])
+                expected = 2 if mode == 'output-query' else 0
+                self.assertEqual(report['outputProtectionQueries'], expected)
+                self.assertEqual(report['outputProtectionCallbacksDelivered'], expected)
+
+    def test_init_time_output_query_is_delivered_before_policy_requests(self):
+        result, report = self.run_probe('init-output-query')
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual([p['keyStatus'] for p in report['policies']], [0, 3])
+        self.assertEqual(report['outputProtectionQueries'], 1)
+        self.assertEqual(report['outputProtectionCallbacksDelivered'], 1)
+        self.assertEqual(report['outputProtectionEnableRequests'], 1)
+        self.assertFalse(report['outputProtectionVerified'])
+
+    def test_query_after_synchronous_policy_result_precedes_next_policy_and_report(self):
+        result, report = self.run_probe('resolved-output-query')
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(report['outputProtectionQueries'], 2)
+        self.assertEqual(report['outputProtectionCallbacksDelivered'], 2)
+        self.assertEqual(report['outputProtectionEnableRequests'], 0)
+        self.assertEqual(report['hostTaskBarriersCompleted'], 3)
+
+    def test_blocked_initialization_callback_has_bounded_host_barrier(self):
+        result, report = self.run_probe('init-output-query-blocked')
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(report['error'], 'HOST_TASK_BARRIER_TIMEOUT')
 
     def test_rejection_omits_raw_messages_and_system_codes(self):
         result, report = self.run_probe('rejected')
