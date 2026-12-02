@@ -1,0 +1,45 @@
+name: AppImage preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: appimage-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Choose release channel
+        shell: bash
+        run: |
+          case "$GITHUB_REF_NAME" in main|hevc) CHANNEL="$GITHUB_REF_NAME";; *) echo 'Choose main or hevc.' >&2; exit 1;; esac
+          VERSION="$(cat packaging/release-version)"
+          if [[ "$CHANNEL" == hevc ]]; then VERSION="${VERSION/preview/hevc-preview}"; fi
+          echo "CHANNEL=$CHANNEL" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Build portable runtime and AppImage
+        run: bash packaging/build-appimage.sh "$CHANNEL" "$VERSION"
+      - name: Verify packaged tools without a user profile
+        run: |
+          mkdir -p build/empty-home
+          HOME="$PWD/build/empty-home" APPIMAGE_EXTRACT_AND_RUN=1 dist/*.AppImage --check
+      - name: Publish preview and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG="v$VERSION"
+          NOTES="packaging/release-notes-${CHANNEL}.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo 'This version already exists. Increment packaging/release-version for a new candidate.' >&2
+            exit 1
+          fi
+          gh release create "$TAG" dist/*.AppImage dist/*-sources.tar.xz dist/*-source-manifest.json dist/*-dependencies.json dist/SHA256SUMS dist/build-info.json \
+            --target "$GITHUB_SHA" --title "Netflix TV Linux $VERSION" \
+            --notes-file "$NOTES" --prerelease

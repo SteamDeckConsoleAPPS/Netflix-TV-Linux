@@ -4,11 +4,20 @@
 
 Browse the original TV interface, choose your profile and watch in a native Linux window. Designed for the couch, with Steam Deck and SteamOS as target platforms.
 
-[Ελληνικά](README.el.md) · [Screenshots](#screenshots) · [Build and run](#build-and-run) · [Roadmap](#roadmap) · [Credits](#credits)
+[Download previews](https://github.com/slaveitgr/Netflix-TV-Linux/releases) · [Ελληνικά](README.el.md) · [Screenshots](#screenshots) · [Build and run](#build-and-run) · [Roadmap](#roadmap) · [Credits](#credits)
 
 [![Checks](https://github.com/slaveitgr/Netflix-TV-Linux/actions/workflows/checks.yml/badge.svg)](https://github.com/slaveitgr/Netflix-TV-Linux/actions/workflows/checks.yml)
 
-> **Development preview.** Sign-in, profile selection and protected film/episode playback have been confirmed on the development PC, including actual decoded **1920 × 1080** video. Playback reliability is still being improved: visible picture freezes remain, and whole-system freezes have also been reported. Netflix 4K/HDR, physical Steam Deck testing and release packaging are not complete.
+> **Development preview.** Sign-in, profile selection and protected film/episode playback have been confirmed on the development PC, including actual decoded **1920 × 1080** video. Playback reliability is still being improved: visible picture freezes remain, and whole-system freezes have also been reported. Netflix 4K/HDR and physical Steam Deck testing are not complete. AppImage previews are available for fresh-machine testing.
+
+## Download previews
+
+| AppImage | Branch | Use |
+| --- | --- | --- |
+| **Main** | [`main`](https://github.com/slaveitgr/Netflix-TV-Linux/tree/main) | Working H.264 / 1080p checkpoint. |
+| **HEVC experimental** | [`hevc`](https://github.com/slaveitgr/Netflix-TV-Linux/tree/hevc) | Software HEVC decoding experiments and first-failure stream diagnostics; playback stops are unresolved. |
+
+Download from [Releases](https://github.com/slaveitgr/Netflix-TV-Linux/releases). First run acquires external components from their official servers and asks you to sign in. Account state is never included in the download. See [setup, checks and limitations](docs/appimage.md). Both candidates are development previews; **neither establishes Netflix 4K**.
 
 ## What is included
 
@@ -83,7 +92,7 @@ npm run native:check
 npm run native:build
 ```
 
-This builds `scene_viewer` and `cdmhost` in `build/native/`. Building the host does not supply a CDM or service authorization. Ready-made DEB/AppImage releases and a complete first-run installer are planned; the current setup is a source build.
+This builds `scene_viewer` and `cdmhost` in `build/native/`. Building the host does not supply a CDM or service authorization. The source-build instructions below are an alternative to the [AppImage previews](docs/appimage.md). DEB packaging is not yet provided.
 
 ### 3. Select compatible assets and launch
 
@@ -107,7 +116,7 @@ The window stays open until closed. The defaults remain **H.264**, **software de
 | `--ca-file /absolute/path/to/public-ca.pem` | Use an application-specific public CA bundle while retaining certificate and hostname verification. |
 | `--seconds 25` | Bound a development run to 25 seconds. |
 
-`--video-decoder nvdec` and `--video-codecs h264-hevc` are research options. Local hardware decoder probes have passed, but protected HEVC playback has failed in testing. **Use H.264 for the current working playback path.**
+`--video-decoder nvdec` and `--video-codecs h264-hevc` are research options. The separate HEVC branch has decoded protected HEVC 1080p, but sessions still stop with unresolved stream initialization failures. **Use H.264 for the current working playback path.**
 
 An existing compatible runtime tree can be imported with `scripts/import-runtime-assets.py`. It expects the supported `tvui/` and `port2/` source layout, creates a new private asset set, and returns its `assetsDir`; existing sets are left unchanged. Inspect the available arguments with:
 

@@ -1,0 +1,9 @@
+**
+!packaging/
+!packaging/Dockerfile
+!packaging/Dockerfile.dockerignore
+!packaging/bundle-native.py
+!packaging/dialog.c
+!src/
+!src/native/
+!src/native/**

@@ -57,6 +57,7 @@ function prepareCompatibility(options) {
   }
   const env = {
     PATH: '/usr/local/bin:/usr/bin:/bin', HOME: data, LANG: process.env.LANG || 'en_US.UTF-8',
+    ...require('./packaged-environment.cjs').packagedEnvironment(),
     NETFLIX_TV_ASSETS_DIR: assets, NETFLIX_TV_NATIVE_DIR: native,
     NETFLIX_TV_DATA_DIR: data, NETFLIX_TV_CACHE_DIR: cache,
     NETFLIX_TV_SCRIPT_CACHE_DIR: ensurePrivateDirectory(path.join(paths.cache,'scripts')),

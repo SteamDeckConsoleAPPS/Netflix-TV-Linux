@@ -36,3 +36,7 @@ __pycache__/
 cookies*.json
 *token*.json
 session*.json
+
+# Explicit public service trust anchors; private keys remain excluded.
+!/packaging/trust/netflix-partner-root.pem
+!/packaging/trust/netflix-primary-root-2009.pem
