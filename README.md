@@ -1,6 +1,6 @@
 # Netflix TV/Console App for Linux
 
-> **UHD research branch:** `research/uhd-cenc` contains experimental [CENC metadata work](docs/cenc-research.md). The working playback checkpoint remains on [`main`](https://github.com/slaveitgr/Netflix-TV-Linux/tree/main). This research has not established Netflix 4K playback.
+> **UHD research branch:** `research/uhd-cenc` contains experimental [CENC metadata work](docs/cenc-research.md). The working playback checkpoint remains on [`main`](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/tree/main). This research has not established Netflix 4K playback.
 
 **The Netflix TV experience, built for a controller and a Linux screen.**
 
@@ -8,7 +8,7 @@ Browse the original TV interface, choose your profile and watch in a native Linu
 
 [Ελληνικά](README.el.md) · [Screenshots](#screenshots) · [Build and run](#build-and-run) · [Roadmap](#roadmap) · [Credits](#credits)
 
-[![Checks](https://github.com/slaveitgr/Netflix-TV-Linux/actions/workflows/checks.yml/badge.svg)](https://github.com/slaveitgr/Netflix-TV-Linux/actions/workflows/checks.yml)
+[![Checks](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/actions/workflows/checks.yml/badge.svg)](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/actions/workflows/checks.yml)
 
 > **Development preview.** Sign-in, profile selection and protected film/episode playback have been confirmed on the development PC, including actual decoded **1920 × 1080** video. Playback reliability is still being improved: visible picture freezes remain, and whole-system freezes have also been reported. Netflix 4K/HDR, physical Steam Deck testing and release packaging are not complete.
 
@@ -79,7 +79,7 @@ Install Node.js 22 or 24 separately if the distribution's default version is old
 ### 2. Build the application helpers
 
 ```sh
-git clone https://github.com/slaveitgr/Netflix-TV-Linux.git
+git clone https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux.git
 cd Netflix-TV-Linux
 npm run native:check
 npm run native:build
