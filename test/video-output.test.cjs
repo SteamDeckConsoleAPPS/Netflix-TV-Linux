@@ -31,6 +31,44 @@ function cdmPacket(width = 4, height = 4, value = 81) {
   const layout = frameLayout(width, height, 'i420'), header = u32(width, height), data = Buffer.alloc(layout.bytes, 128); data.fill(value, 0, layout.yBytes); return Buffer.concat([header, data]);
 }
 
+function fixtureClock() {
+  let now = Date.now(), nextId = 0;
+  const pending = new Map();
+  function schedule(callback, delay, interval, args) {
+    const timer = { id: ++nextId, at: now + Math.max(1, Number(delay) || 0), interval, callback, args,
+      ref() { return this; }, unref() { return this; } };
+    pending.set(timer.id, timer); return timer;
+  }
+  const cancel = timer => pending.delete(timer?.id);
+  return {
+    now: () => now,
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [Math.floor(now)])); }
+      static now() { return Math.floor(now); }
+    },
+    setTimeout: (callback, delay, ...args) => schedule(callback, delay, 0, args),
+    clearTimeout: cancel,
+    setInterval: (callback, delay, ...args) => schedule(callback, delay, Math.max(1, Number(delay) || 0), args),
+    clearInterval: cancel,
+    setImmediate,
+    wait: delay => new Promise(resolve => schedule(resolve, delay, 0, [])),
+    async advance(milliseconds) {
+      const end = now + milliseconds;
+      for (;;) {
+        const timer = [...pending.values()].filter(item => item.at <= end)
+          .sort((a, b) => a.at - b.at || a.id - b.id)[0];
+        if (!timer) { now = end; return; }
+        now = timer.at; pending.delete(timer.id);
+        if (timer.interval) { timer.at += timer.interval; pending.set(timer.id, timer); }
+        timer.callback(...timer.args);
+        // Flush the actual factory's asynchronous CDM/queue continuations before
+        // advancing media time; CI scheduler stalls must not manufacture lateness.
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
+  };
+}
+
 test('NTV1 is exact for odd I420 planes, while the RGBA header remains compatible', () => {
   assert.equal(frameLayout(3, 3, 'i420').bytes, 17);
   const header = frameHeader({ w: 3, h: 3 }, Buffer.alloc(17), 7, 'i420');
@@ -125,7 +163,7 @@ test('decoder reports whitelist requested/actual/fallback and never copy private
   record({ decoderPath: 'secret', actualDecoder: 'nvdec' }); assert.deepEqual(JSON.parse(fs.readFileSync(file)), result);
 });
 
-function mediaHarness(t, { direct = true, spawn, totalFrames = 100, delayedFrame = false, compressed = null, decryptFailure = false, fastDecoderTimeout = false, emptyInitOnly = false, truncatedCdmResponse = false } = {}) {
+function mediaHarness(t, { direct = true, spawn, totalFrames = 100, delayedFrame = false, compressed = null, decryptFailure = false, fastDecoderTimeout = false, emptyInitOnly = false, truncatedCdmResponse = false, clock = null } = {}) {
   const dir = directory(t), frameDir = path.join(dir, 'frames'); fs.mkdirSync(frameDir, { mode: 0o700 });
   const source = path.resolve(__dirname, '../src/runtime/media.cjs'), realRequire = createRequire(source);
   const activity = { spawned: [], batches: [], generated: 0, errors: [], presentations: [] }, bridge = { OP: { SET_INIT: 5, DECRYPT: 6, VDEC_SEG: 8 } };
@@ -135,15 +173,16 @@ function mediaHarness(t, { direct = true, spawn, totalFrames = 100, delayedFrame
     if (op === 8) {
       if (truncatedCdmResponse) return { status: 0, rets: [Buffer.concat([u32(4, 4), Buffer.alloc(1)]), Buffer.from('1,1')] };
       const start = +args[2], maximum = +args[3], count = Math.min(maximum, totalFrames - start); activity.batches.push(maximum); activity.generated += count;
-      if (delayedFrame) await wait(60);
+      if (delayedFrame) await (clock ? clock.wait(60) : wait(60));
       return { status: 0, rets: [Buffer.concat(Array.from({ length: count }, (_, n) => cdmPacket(4, 4, 81 + ((start + n) % 80)))), Buffer.from((start + count) + ',' + (start + count < totalFrames ? '-1' : String(start + count)))] };
     }
     return { status: 0, rets: [args[1]] };
   };
   const environment = { ...process.env, NETFLIX_TV_FRAME_DIR: frameDir, NETFLIX_TV_RUNTIME_DIR: dir, NETFLIX_TV_FRAME_FORMAT: direct ? 'i420' : 'rgba', NETFLIX_TV_VIDEO_DECODER: 'nvdec', NOAVHOLD: '1' };
   for (const key of ['MEDIALOG', 'MEDIADUMP', 'FFLOG', 'OPENSTACK']) delete environment[key];
-  const sandbox = { module: { exports: {} }, Buffer, URL, console, setTimeout: (callback, delay, ...args) => setTimeout(callback, fastDecoderTimeout && delay === 12000 ? 30 : delay, ...args), clearTimeout, setInterval, clearInterval, setImmediate, process: { env: environment, on() {}, exit() {}, getuid: process.getuid },
-    require(name) { if (name === './cdmbridge.cjs') return bridge; if (name === './video-output.cjs') { const original = realRequire(name); return { ...original, writeVideoFrame(...args) { activity.presentations.push({ at: performance.now(), sequence: args[3], generated: activity.generated }); return original.writeVideoFrame(...args); } }; } if (name === '../core/paths.cjs') return { requireFrameDirectory: () => frameDir }; if (name === 'child_process') return { spawn(...args) { activity.spawned.push(args); if (spawn) return spawn(...args); throw new Error('The direct CDM path must not spawn FFmpeg.'); } }; return realRequire(name); } };
+  const timers = clock || { setTimeout, clearTimeout, setInterval, clearInterval, setImmediate };
+  const sandbox = { module: { exports: {} }, Buffer, URL, console, ...(clock ? { Date: clock.Date } : {}), setTimeout: (callback, delay, ...args) => timers.setTimeout(callback, fastDecoderTimeout && delay === 12000 ? 30 : delay, ...args), clearTimeout: timers.clearTimeout, setInterval: timers.setInterval, clearInterval: timers.clearInterval, setImmediate: timers.setImmediate, process: { env: environment, on() {}, exit() {}, getuid: process.getuid },
+    require(name) { if (name === './cdmbridge.cjs') return bridge; if (name === './video-output.cjs') { const original = realRequire(name); return { ...original, writeVideoFrame(...args) { activity.presentations.push({ at: clock ? clock.now() : performance.now(), sequence: args[3], generated: activity.generated }); return original.writeVideoFrame(...args); } }; } if (name === '../core/paths.cjs') return { requireFrameDirectory: () => frameDir }; if (name === 'child_process') return { spawn(...args) { activity.spawned.push(args); if (spawn) return spawn(...args); throw new Error('The direct CDM path must not spawn FFmpeg.'); } }; return realRequire(name); } };
   vm.runInNewContext(fs.readFileSync(source, 'utf8'), sandbox, { filename: source });
   const ctx = { mlog() {}, mono: () => Date.now(), logProxy(_name, object) { const events = new EventEmitter(); object.emit = events.emit.bind(events); object.addListener = events.addListener.bind(events); object.removeListener = events.removeListener.bind(events); return object; } };
   const media = sandbox.module.exports(ctx); t.after(() => media.closeAll());
@@ -175,11 +214,15 @@ test('actual media chain presents direct CDM I420 without FFmpeg and bounds deco
 });
 
 test('paced direct playback decodes full batches of four without increasing queue bounds or bursting output', async t => {
-  const fixture = mediaHarness(t, { totalFrames: 48, delayedFrame: true }), { player } = await fixture.start();
+  const clock = fixtureClock();
+  const fixture = mediaHarness(t, { totalFrames: 48, delayedFrame: true, clock }), { player } = await fixture.start();
   let ended = false, eventLoopTicks = 0;
-  const ticker = setInterval(() => eventLoopTicks++, 10); t.after(() => clearInterval(ticker));
+  let heartbeat;
+  const beat = () => { eventLoopTicks++; heartbeat = setImmediate(beat); };
+  heartbeat = setImmediate(beat); t.after(() => clearImmediate(heartbeat));
   player.addListener('endofstream', () => { ended = true; });
-  await until(() => ended, 5000);
+  for (let elapsed = 0; !ended && elapsed < 5000; elapsed += 10) await clock.advance(10);
+  assert.equal(ended, true, 'All queued frames must reach EOS within five seconds of media time.');
   const frames = fixture.activity.presentations;
   assert.equal(frames.length, 48); assert.equal(fixture.activity.batches.length, 12);
   assert.ok(fixture.activity.batches.every(size => size === 4));
