@@ -4,9 +4,9 @@
 
 Browse the original TV interface, choose your profile and watch in a native Linux window. Designed for the couch, with Steam Deck and SteamOS as target platforms.
 
-[Download previews](https://github.com/slaveitgr/Netflix-TV-Linux/releases) · [Ελληνικά](README.el.md) · [Screenshots](#screenshots) · [Build and run](#build-and-run) · [Roadmap](#roadmap) · [Credits](#credits)
+[Download previews](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/releases) · [Ελληνικά](README.el.md) · [Screenshots](#screenshots) · [Build and run](#build-and-run) · [Roadmap](#roadmap) · [Credits](#credits)
 
-[![Checks](https://github.com/slaveitgr/Netflix-TV-Linux/actions/workflows/checks.yml/badge.svg)](https://github.com/slaveitgr/Netflix-TV-Linux/actions/workflows/checks.yml)
+[![Checks](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/actions/workflows/checks.yml/badge.svg)](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/actions/workflows/checks.yml)
 
 > **Development preview.** Sign-in, profile selection and protected film/episode playback have been confirmed on the development PC, including actual decoded **1920 × 1080** video. Playback reliability is still being improved: visible picture freezes remain, and whole-system freezes have also been reported. Netflix 4K/HDR and physical Steam Deck testing are not complete. AppImage previews are available for fresh-machine testing.
 
@@ -14,10 +14,10 @@ Browse the original TV interface, choose your profile and watch in a native Linu
 
 | AppImage | Branch | Use |
 | --- | --- | --- |
-| **Main** | [`main`](https://github.com/slaveitgr/Netflix-TV-Linux/tree/main) | Working H.264 / 1080p checkpoint. |
-| **HEVC experimental** | [`hevc`](https://github.com/slaveitgr/Netflix-TV-Linux/tree/hevc) | Software HEVC decoding experiments and first-failure stream diagnostics; playback stops are unresolved. |
+| **Main** | [`main`](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/tree/main) | Working H.264 / 1080p checkpoint. |
+| **HEVC experimental** | [`hevc`](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/tree/hevc) | Software HEVC decoding experiments and first-failure stream diagnostics; playback stops are unresolved. |
 
-Download from [Releases](https://github.com/slaveitgr/Netflix-TV-Linux/releases). First run acquires external components from their official servers and asks you to sign in. Account state is never included in the download. See [setup, checks and limitations](docs/appimage.md). Both candidates are development previews; **neither establishes Netflix 4K**.
+Download from [Releases](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/releases). First run acquires external components from their official servers and asks you to sign in. Account state is never included in the download. See [setup, checks and limitations](docs/appimage.md). Both candidates are development previews; **neither establishes Netflix 4K**.
 
 ## What is included
 
@@ -86,7 +86,7 @@ Install Node.js 22 or 24 separately if the distribution's default version is old
 ### 2. Build the application helpers
 
 ```sh
-git clone https://github.com/slaveitgr/Netflix-TV-Linux.git
+git clone https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux.git
 cd Netflix-TV-Linux
 npm run native:check
 npm run native:build

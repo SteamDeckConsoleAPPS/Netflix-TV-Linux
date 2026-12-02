@@ -1,6 +1,6 @@
 # Netflix TV/Console App for Linux
 
-**Δοκιμαστικά AppImages:** [Λήψεις στο GitHub Releases](https://github.com/slaveitgr/Netflix-TV-Linux/releases). Η έκδοση **Main** διατηρεί τη λειτουργική διαδρομή H.264 / 1080p. Η ξεχωριστή έκδοση **HEVC** είναι πειραματική, ελέγχει πρώτα τον software HEVC decoder και έχει ακόμη διακοπές αναπαραγωγής. **Το Netflix 4K δεν έχει επιτευχθεί.** Στην πρώτη εκκίνηση γίνεται λήψη των εξωτερικών components από τις επίσημες πηγές και νέα σύνδεση στον λογαριασμό. [Οδηγίες και περιορισμοί](docs/appimage.md).
+**Δοκιμαστικά AppImages:** [Λήψεις στο GitHub Releases](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/releases). Η έκδοση **Main** διατηρεί τη λειτουργική διαδρομή H.264 / 1080p. Η ξεχωριστή έκδοση **HEVC** είναι πειραματική, ελέγχει πρώτα τον software HEVC decoder και έχει ακόμη διακοπές αναπαραγωγής. **Το Netflix 4K δεν έχει επιτευχθεί.** Στην πρώτη εκκίνηση γίνεται λήψη των εξωτερικών components από τις επίσημες πηγές και νέα σύνδεση στον λογαριασμό. [Οδηγίες και περιορισμοί](docs/appimage.md).
 
 
 **Η εμπειρία Netflix TV, με χειριστήριο και οθόνη Linux.**
@@ -9,7 +9,7 @@
 
 [English](README.md) · [Screenshots](#screenshots) · [Εγκατάσταση από τον κώδικα](#εγκατάσταση-από-τον-κώδικα) · [Roadmap](#roadmap) · [Credits](#credits)
 
-[![Checks](https://github.com/slaveitgr/Netflix-TV-Linux/actions/workflows/checks.yml/badge.svg)](https://github.com/slaveitgr/Netflix-TV-Linux/actions/workflows/checks.yml)
+[![Checks](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/actions/workflows/checks.yml/badge.svg)](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/actions/workflows/checks.yml)
 
 > **Έκδοση ανάπτυξης.** Στο PC ανάπτυξης επιβεβαιώθηκαν σύνδεση, επιλογή προφίλ και προστατευμένη αναπαραγωγή ταινιών/επεισοδίων, με πραγματικά αποκωδικοποιημένο βίντεο **1920 × 1080**. Η αξιοπιστία παραμένει προτεραιότητα: υπάρχουν παγώματα εικόνας και έχουν αναφερθεί παγώματα ολόκληρου του συστήματος. Netflix 4K/HDR, δοκιμές σε πραγματικό Steam Deck και πακέτα τελικής εγκατάστασης δεν έχουν ολοκληρωθεί.
 
@@ -80,7 +80,7 @@ sudo apt-get install -y build-essential pkg-config libsdl2-dev libgles2-mesa-dev
 ### 2. Μεταγλώττιση των helpers
 
 ```sh
-git clone https://github.com/slaveitgr/Netflix-TV-Linux.git
+git clone https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux.git
 cd Netflix-TV-Linux
 npm run native:check
 npm run native:build
