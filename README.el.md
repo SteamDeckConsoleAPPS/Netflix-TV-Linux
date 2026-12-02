@@ -1,5 +1,8 @@
 # Netflix TV/Console App for Linux
 
+**Πειραματική έκδοση HEVC:** software αποκωδικοποίηση με πραγματικό αρχικό έλεγχο Main/Main10, προαιρετικό NVIDIA NVDEC και διαγνωστικό πρώτης αποτυχίας αρχικοποίησης. Οι διακοπές αναπαραγωγής παραμένουν υπό διερεύνηση· **Netflix 4K δεν έχει επιτευχθεί**. Για την απλή H.264/1080p έκδοση επιλέξτε το [main](https://github.com/slaveitgr/Netflix-TV-Linux/tree/main). [AppImages](https://github.com/slaveitgr/Netflix-TV-Linux/releases) · [Οδηγίες](docs/appimage.md).
+
+
 > **Branch έρευνας UHD:** το `research/uhd-cenc` περιέχει πειραματική [υποστήριξη metadata CENC](docs/cenc-research.md). Το λειτουργικό checkpoint παραμένει στο [`main`](https://github.com/slaveitgr/Netflix-TV-Linux/tree/main). Η έρευνα δεν έχει επιτύχει αναπαραγωγή Netflix 4K.
 
 **Η εμπειρία Netflix TV, με χειριστήριο και οθόνη Linux.**

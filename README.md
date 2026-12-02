@@ -1,5 +1,10 @@
 # Netflix TV/Console App for Linux
 
+> **HEVC experimental channel.** This branch includes verified software HEVC decoding (AMD/Intel-compatible CPU path), optional NVIDIA NVDEC and first-failure stream diagnostics. Protected HEVC1080p has decoded frames, but stream-initialization failures still stop sessions. **Netflix 4K is not established.** For the working H.264 checkpoint, use [main](https://github.com/slaveitgr/Netflix-TV-Linux/tree/main).
+
+[Download AppImage previews](https://github.com/slaveitgr/Netflix-TV-Linux/releases) · [First-run setup](docs/appimage.md) · [HEVC evidence](docs/hevc-experimental.md)
+
+
 > **UHD research branch:** `research/uhd-cenc` contains experimental [CENC metadata work](docs/cenc-research.md). The working playback checkpoint remains on [`main`](https://github.com/slaveitgr/Netflix-TV-Linux/tree/main). This research has not established Netflix 4K playback.
 
 **The Netflix TV experience, built for a controller and a Linux screen.**

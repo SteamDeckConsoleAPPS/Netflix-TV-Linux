@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+APPDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+export NETFLIX_TV_APPDIR="$APPDIR"
+export PATH="$APPDIR/usr/bin:/usr/local/bin:/usr/bin:/bin"
+export LD_LIBRARY_PATH="$APPDIR/usr/lib:$APPDIR/usr/lib/x86_64-linux-gnu"
+export PYTHONHOME="$APPDIR/usr"
+export PYTHONPATH="$APPDIR/usr/lib/python3/dist-packages"
+export FONTCONFIG_FILE="$APPDIR/etc/fonts/fonts.conf"
+export FONTCONFIG_PATH="$APPDIR/etc/fonts"
+export SSL_CERT_FILE="$APPDIR/etc/ssl/certs/ca-certificates.crt"
+export CURL_CA_BUNDLE="$SSL_CERT_FILE"
+exec "$APPDIR/usr/bin/node" "$APPDIR/opt/netflix-tv/packaging/launch.cjs" "$@"

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "buildId": "20261127_54832",
+  "recordedDate": "2026-12-02",
+  "trust": [
+    { "file": "trust/netflix-partner-root.pem", "bytes": 1452, "sha256": "0c4f0fdf003399a2ffd3225810b241b3f8b52d46145bf224c0ca323bf847079c" },
+    { "file": "trust/netflix-primary-root-2009.pem", "bytes": 1428, "sha256": "2032814fe46edd72283fefb4ded1c6ec44bd1c5907fb8b924d6f3bc5feaddb20" }
+  ],
+  "scripts": [
+    { "name": "darwinBootstrap.js", "url": "https://assets.nflxext.com/us/tvui/ql/20261127/54832/release/darwinBootstrap.js", "bytes": 2050767, "sha256": "1dc2eec1a85846bb4462f39dc486dae258126144ebea3a80ad116da4533ca1d1" },
+    { "name": "darwinMain.99d71a773c4145889923.js", "url": "https://assets.nflxext.com/us/tvui/ql/20261127/54832/release/darwinMain.99d71a773c4145889923.js", "bytes": 2204663, "sha256": "c02d3eb8e19722356286dae9c896b1aa46ba5fe2d88582a026fc04881d6d4b98" },
+    { "name": "tvui.foundation.906b0e0249354a1546eb.js", "url": "https://assets.nflxext.com/us/tvui/ql/20261127/54832/release/tvui.foundation.906b0e0249354a1546eb.js", "bytes": 292962, "sha256": "e358b8b615090f38370f421ade5c2c46921c267877a38bb891246c61877eefb0" },
+    { "name": "urql.b71bd6f44b3605b79720.js", "url": "https://assets.nflxext.com/us/tvui/ql/20261127/54832/release/urql.b71bd6f44b3605b79720.js", "bytes": 197568, "sha256": "508eb123b397f477eaf92a26efb6816b44e6f716e375f9e7a860db799b6949ab" },
+    { "name": "auiStartup.js", "kind": "aui", "url": "https://assets.nflxext.com/us/tvui/aui/20261104_53793/release/auiStartup.js", "bytes": 5842419, "sha256": "0fd055bbbec40bcd123edc6d9711379b304dfe8622432c3cfd2a4c227a1f4705" },
+    { "name": "nrdjs.min.js", "kind": "nrdjs", "url": "https://occ.a.nflxso.net/genc/nrdjs/v5.0.157-8604/nrdjs.min.js", "bytes": 5004470, "sha256": "771380635aad435385804fa361e49a2606b9c37c6b57702351881f6737a8cdff" }
+  ],
+  "widevine": {
+    "componentId": "oimompecagnajdejgnnjijobebaeigek",
+    "version": "4.10.3112.0",
+    "url": "https://dl.google.com/release2/chrome_component/acqexsh26ysyu3zxeotqtsp63idq_4.10.3112.0/oimompecagnajdejgnnjijobebaeigek_4.10.3112.0_linux64_ad7kyx4q7wx7xknykmkbonbbmnwq.crx3",
+    "bytes": 21970001,
+    "sha256": "1bf1f200dcccd461b2d029d000d0fcf800f0571c932db31467b9d5d301e0a98f"
+  }
+}
