@@ -15,14 +15,29 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const cp = require('child_process');
+const { parseRichText, prepareRichTextRequest } = require('../core/rich-text.cjs');
 const { prepareUiPreference } = require('./ui-preference.cjs');
 const { recordPlaybackRepresentations, recordPlaybackSelection } = require('../core/playback-metrics.cjs');
+const { STREAMING_POOL_BYTES, LEGACY_POOL_BYTES } = require('../core/media-budget.cjs');
+const { instrumentBufferPolicy, createBufferPolicyTelemetry } = require('./buffer-policy.cjs');
+const VIDEO_PROFILES = require('../core/video-capabilities.cjs').videoProfilesFor(process.env.NETFLIX_TV_VIDEO_CODECS || 'h264', {
+  schemaVersion: 1,
+  hevcMain: process.env.NETFLIX_TV_HEVC_MAIN_VERIFIED === '1',
+  hevcMain10: process.env.NETFLIX_TV_HEVC_MAIN10_VERIFIED === '1',
+  maxLevel: process.env.NETFLIX_TV_HEVC_MAIN_VERIFIED === '1' && process.env.NETFLIX_TV_HEVC_MAIN10_VERIFIED === '1' ? 50 : null,
+});
 const { instrumentMediaOffers, instrumentMediaSelection } = require('./media-offers.cjs');
+const { createScriptAssets, expectedDigest } = require('../core/script-assets.cjs');
+const { decodeHttpContent } = require('../core/http-content.cjs');
+const { summarizeRuntimeFault } = require('../core/runtime-fault.cjs');
+const { nextHttpRedirect } = require('../core/http-redirect.cjs');
+const { readUiBuildMetadata, alignUiBuildMetadata } = require('../core/ui-build-metadata.cjs');
+const { ProfileSettingsStore } = require('../core/profile-settings.cjs');
 const FRAME_DIR = require('../core/paths.cjs').requireFrameDirectory();
 
 
-process.on('unhandledRejection', e=>{ console.log('\n[UNHANDLED REJECTION]\n'+((e&&e.stack)||e)); });
-process.on('uncaughtException', e=>{ console.log('\n[UNCAUGHT]\n'+((e&&e.stack)||e)); });
+process.on('unhandledRejection', e=>recordRuntimeException(e,'promise'));
+process.on('uncaughtException', e=>recordRuntimeException(e,'process'));
 
 (function ensureCdmHost(){
   if (process.env.NOCDMHOST === '1') return;
@@ -49,25 +64,62 @@ const DATA = process.env.NETFLIX_TV_DATA_DIR, CACHE = process.env.NETFLIX_TV_CAC
 const BUILD = process.env.NETFLIX_TV_BUILD_ID || '20261016_37301';
 const REL = path.join(ASSETS, 'tvui/apps/gibbontvui', BUILD, 'release');
 const UI = path.join(REL, 'darwinBootstrap.js');
+const uiBuildMetadata=readUiBuildMetadata(fs.readFileSync(UI,'utf8'),BUILD);
+const profileSettings=new ProfileSettingsStore(DATA);
+const bufferPolicy=createBufferPolicyTelemetry(process.env.NETFLIX_TV_RUNTIME_DIR);
+process.once('exit',()=>bufferPolicy.close());
+let injectedProfileSettings=null;
 const CDN = 'https://secure.netflix.com/us/tvui/ql/' + BUILD.replace('_','/') + '/release';
+const scriptAssets = createScriptAssets({ assetsDir:ASSETS, cacheDir:process.env.NETFLIX_TV_SCRIPT_CACHE_DIR || CACHE, defaultBuild:BUILD, caFile:process.env.CURL_CA_BUNDLE });
+const policyScriptHashes = new Map();
+const runtimeFaultHistory=[];
+function rememberUiPolicy(requestUrl,bytes,policyRequest) {
+  if(!policyRequest || requestUrl.protocol!=='https:') return;
+  try {
+    const policy=JSON.parse(bytes.toString('utf8')), ui=policy.ui;
+    if(!ui || String(ui.hashalgorithm).toLowerCase().replace('-','')!=='sha256') throw new Error('Unsupported policy hash');
+    const asset=scriptAssets.resolve({url:ui.url}), digest=expectedDigest(undefined,ui.hashvalue);
+    if(!digest) throw new Error('Missing policy hash');
+    policyScriptHashes.set(asset.url,digest);
+    safeRuntimeStatus('policy-status.json','discovery','POLICY_HASH_RECORDED',{build:asset.build});
+  } catch { safeRuntimeStatus('policy-status.json','discovery','POLICY_FORMAT_UNSUPPORTED'); }
+}
+function safeRuntimeStatus(file, scope, code, details={}) {
+  try { fs.writeFileSync(path.join(process.env.NETFLIX_TV_RUNTIME_DIR,file), JSON.stringify({scope,code,updatedAt:new Date().toISOString(),...details}), {mode:0o600}); } catch {}
+}
+function recordRuntimeException(error,scope) {
+  const summary=summarizeRuntimeFault(error);
+  safeRuntimeStatus('runtime-error.json',scope,summary.type,summary);
+  if(summary.actionable) {
+    safeRuntimeStatus('runtime-actionable-error.json',scope,summary.type,summary);
+    const item={scope,...summary}, signature=JSON.stringify(item);
+    if(!runtimeFaultHistory.some(entry=>JSON.stringify(entry)===signature)) {
+      runtimeFaultHistory.push(item); if(runtimeFaultHistory.length>24) runtimeFaultHistory.shift();
+      safeRuntimeStatus('runtime-faults.json','history','CAPTURED',{faults:runtimeFaultHistory});
+    }
+  }
+}
 
 let context; // contexto V8 compartilhado (bootstrap + chunks)
 
-function loadChunk(fname, url) {
-
-  const isQl = !url || /\/us\/tvui\/ql\//.test(url);
-  const simple = !/[\/?]/.test(fname) && isQl;
+function loadChunk(fname, url, headers) {
   const ERRTXT = /error-text\/(config\.text\.lruderrorpage\.[A-Za-z0-9-]+\.js)/.exec(String(url||fname));   // textos da tela de erro nativa (splash/error-text, extraidos do libnetflix)
-  const local = ERRTXT ? path.join(ASSETS, 'splash/error-text', ERRTXT[1]) : simple ? path.join(REL, fname) : path.join(REL, 'ext', (url||fname).replace(/^https?:\/\//,'').replace(/[^A-Za-z0-9._-]/g, '_').slice(-150));
-  const src = (url && /^https?:/.test(url) && !simple) ? url : CDN + '/' + fname;
-  const _l = local;
-  if (!fs.existsSync(local)) {
-    console.log('[loadChunk] baixando:', src);
-    try { fs.mkdirSync(path.dirname(local), { recursive: true });
-      cp.execFileSync('curl', ['-sf', '-o', local, src], { timeout: 60000 }); }
-    catch (e) { console.log('  ERRO baixando', fname, e.message.split('\n')[0]); try{fs.unlinkSync(local);}catch{} return false; }
+  let code;
+  try {
+    let selectedUrl=url;
+    if(!selectedUrl && nrdpReal.gibbon && nrdpReal.gibbon.__loc) {
+      try { selectedUrl=new URL(fname,nrdpReal.gibbon.__loc).href; } catch {}
+    }
+    code = ERRTXT ? fs.readFileSync(path.join(ASSETS,'splash/error-text',ERRTXT[1]),'utf8') : scriptAssets.load({filename:fname,url:selectedUrl,headers}).code;
+  } catch (error) {
+    safeRuntimeStatus('script-status.json','load',error.code || 'SCRIPT_LOAD_FAILED');
+    return false;
   }
-  let code = fs.readFileSync(local, 'utf8');
+  code=instrumentBufferPolicy(code);
+  if(require('crypto').createHash('sha256').update(code).digest('hex')==='c02d3eb8e19722356286dae9c896b1aa46ba5fe2d88582a026fc04881d6d4b98') {
+    const check='if(c&&y&&c.isKids!==y.isKidsProfile)throw';
+    if(code.split(check).length===2) code=code.replace(check,'if(globalThis.__stageNativeProfileSettings({currentProfile:r,profilesSummaryRequest:s,userAccount:d,userSettings:c,pendingStatus:f}))throw new Error("Native profile settings refresh pending");'+check);
+  }
 
 
   code = code.split('drawOrder:null!=f?f:o&&b?1:void 0,testAttributes:x}').join('drawOrder:null!=f?f:o&&b?1:void 0,layoutStretch:E,testAttributes:x}');
@@ -123,7 +175,7 @@ function loadChunk(fname, url) {
   if (process.env.MSLDBG && /nrdjs/.test(fname)) code = code.split('throw new ee.A($.A.MSL_PARSE_ERROR,"header/errormsg "+e,_t)').join('(globalThis.__mark("[MSLERRMSG]", String(_t&&_t.message), String(_t&&_t.cause&&_t.cause.message), String(_t&&_t.stack).split("\\n").slice(0,8).join(" | ")), (function(){throw new ee.A($.A.MSL_PARSE_ERROR,"header/errormsg "+e,_t)})())');
   if (process.env.MSLDBG && /nrdjs/.test(fname)) code = code.split('else throw TypeError("Value ["+typeof i+"] is an unsupported type.")').join('else { globalThis.__mark("[MSLPUT]", String(t), Object.prototype.toString.call(i), i&&i.constructor&&i.constructor.name, i&&Object.getPrototypeOf(i)===null, JSON.stringify(i)); throw TypeError("Value ["+typeof i+"] is an unsupported type.") }');
   try { runCached(code, fname); return true; }
-  catch (e) { console.log('[loadChunk] erro rodando', fname, ':', e.message, '\n' + String(e.stack).split('\n').slice(0,6).join('\n')); return false; }
+  catch (e) { recordRuntimeException(e,'script'); safeRuntimeStatus('script-status.json','evaluate','SCRIPT_EVALUATION_FAILED',{errorType:['TypeError','RangeError','ReferenceError','SyntaxError'].includes(e.name)?e.name:'Error'}); return false; }
 }
 function fnameFromOpts(opts) {
   const hdr = opts && opts.headers && opts.headers['X-Gibbon-Cache-Control'];
@@ -243,9 +295,10 @@ function parseJsonStream(str){
   }
   return out;
 }
-function httpLoad(opts, cb){
+function httpLoad(opts, cb, redirectState){
   const id = ++NREQ;
   let url = opts && (opts.url || opts.uri);
+  if(typeof url==='string' && /^https:\/\/uiboot\.netflix\.com\/apps\/gibbontvui(?:_nonmember)?\/upgrade_policy(?:\?|$)/.test(url)) globalThis.__memberBoot=!/gibbontvui_nonmember/.test(url) && (jar.has('NetflixId')||jar.has('SecureNetflixId')) && !process.env.NOMEMBER;
 
   if (typeof url === 'string' && /uiboot\.netflix\.com\/apps\/[^/]+\/upgrade_policy/.test(url) && !process.env.REAL_UIBOOT) {
     const nonm = /gibbontvui_nonmember/.test(url);
@@ -253,7 +306,7 @@ function httpLoad(opts, cb){
     console.log('[policy]', url.slice(0,120), 'nonmember='+nonm, 'identity='+(jar.has('NetflixId')||jar.has('SecureNetflixId')));
     const body = fs.readFileSync(path.join(ASSETS, 'boot', nonm ? 'nonmember_policy.txt' : 'upgrade_policy.json'), 'utf8');
 
-    if (!nonm && (jar.has('NetflixId')||jar.has('SecureNetflixId')) && !process.env.NOMEMBER) { try{ const d=JSON.parse(body); const t=d.uibootdata.tvui; t.hasIdentity='true'; d.ui.url=String(nrdpReal.gibbon.__loc||'').split('?')[0] || d.ui.url; let ti={}; try{ ti=JSON.parse(t.truthInputs); }catch{} ti.abAllocations=ti.abAllocations||{}; ti.userSettings=ti.userSettings||{}; t.truthInputs=JSON.stringify(ti); if(NETLOG) console.log('[net] payload de MEMBRO sintetizado'); return setImmediate(()=>cb && cb({ statusCode:200, url, finalURL:url, headers:['Content-Type: application/json'], data: JSON.stringify(d), duration:1, errorcode:'SUCCESS', reason:'SUCCESS', socketReused:false, sslSessionResumed:false, connect:0 })), { id, cancel(){} }; }catch(e){ console.log('[member payload erro]', e.message); } }
+    if (!nonm && (jar.has('NetflixId')||jar.has('SecureNetflixId')) && !process.env.NOMEMBER) { try{ const d=alignUiBuildMetadata(JSON.parse(body),uiBuildMetadata); const t=d.uibootdata.tvui; t.hasIdentity='true'; d.ui.url=String(nrdpReal.gibbon.__loc||'').split('?')[0] || d.ui.url; let ti={}; try{ ti=JSON.parse(t.truthInputs); }catch{} ti.abAllocations=ti.abAllocations||{}; ti.userSettings=ti.userSettings||{}; const cached=profileSettings.readForScope({NetflixId:jar.get('NetflixId'),SecureNetflixId:jar.get('SecureNetflixId')}); if(cached && ti.userSettings.isKids===undefined){ti.userSettings.isKids=cached.isKids;injectedProfileSettings=cached;} t.truthInputs=JSON.stringify(ti); if(NETLOG) console.log('[net] payload de MEMBRO sintetizado'); return setImmediate(()=>cb && cb({ statusCode:200, url, finalURL:url, headers:['Content-Type: application/json'], data: JSON.stringify(d), duration:1, errorcode:'SUCCESS', reason:'SUCCESS', socketReused:false, sslSessionResumed:false, connect:0 })), { id, cancel(){} }; }catch(e){ console.log('[member payload erro]', e.message); } }
     if (NETLOG) console.log(`[net #${id}] LOCAL upgrade_policy (${body.length}b)`);
     setImmediate(()=>cb && cb({ statusCode:200, url, finalURL:url, headers:['Content-Type: '+(nonm?'text/plain':'application/json')], data: body, duration:1, errorcode:'SUCCESS', reason:'SUCCESS', socketReused:false, sslSessionResumed:false, connect:0 }));
     return { id, cancel(){} };
@@ -263,27 +316,61 @@ function httpLoad(opts, cb){
   if (opts && opts.mslPayload && process.env.NETLOG) console.log(`[net #${id}] mslPayload request ->`, url, JSON.stringify(opts).slice(0,300));
   if (typeof url !== 'string') { if(cb) cb({ statusCode:999, url:String(url), errorcode:'DATAURIERROR', reason:'DATAURIERROR', headers:[], data:'' }); return; }
   let U; try { U = new URL(url); } catch { if(cb) cb({ statusCode:999, url, errorcode:'DATAURIERROR', reason:'DATAURIERROR', headers:[], data:'' }); return; }
+  const isPolicyRequest=Boolean(redirectState && redirectState.policy || U.hostname==='uiboot.netflix.com' && /^\/apps\/gibbontvui(?:_nonmember)?\/upgrade_policy$/.test(U.pathname));
+  if(U.hostname==='uiboot.netflix.com') safeRuntimeStatus('policy-request.json','request','POLICY_REQUEST_SENT',{isUpgradePolicy:/upgrade_policy/.test(U.pathname),isAppboot:/appboot/.test(U.pathname),secure:U.protocol==='https:',live:process.env.REAL_UIBOOT==='1'});
   const body = opts.data!=null ? opts.data : (opts.body!=null ? opts.body : (opts.post!=null ? opts.post : undefined));
-  const method = (opts.method || (body!=null ? 'POST' : 'GET')).toUpperCase();
+  const method = (opts.method || opts.requestMethod || (body!=null ? 'POST' : 'GET')).toUpperCase();
   const headers = reqHeaders(opts.headers);
+  const requestedTimeout=typeof opts.timeout==='number'?opts.timeout:opts.timeout&&opts.timeout.overall;
+  const deadline=redirectState && redirectState.deadline || Date.now()+(Number.isFinite(requestedTimeout)&&requestedTimeout>0?requestedTimeout:30000);
+  const remaining=Math.max(1,deadline-Date.now());
+  if(U.hostname==='uiboot.netflix.com') safeRuntimeStatus('policy-timing.json','request','STARTED',{requestedTimeout:Number.isFinite(requestedTimeout)?requestedTimeout:null,effectiveTimeoutMs:remaining,method});
+  let redirectRequest, handedOff=false, responded=false, overallTimer;
+  const callback=cb;
+  cb=result=>{ if(responded) return; responded=true; clearTimeout(overallTimer); if(callback) { try{callback(result);}catch(error){recordRuntimeException(error,'network-callback');} } };
   if (/\.netflix\.com$/.test(U.hostname) && jar.size && !headers['Cookie'] && !headers['cookie']) headers['Cookie'] = jarHeader();
   if (body!=null && headers['Content-Length']==null)
     headers['Content-Length'] = Buffer.byteLength(typeof body==='string'?body:Buffer.from(body));
-  const wantBytes = opts.format === 'uint8array';
+  const wantBytes = opts.format === 'uint8array' || opts.format === 'arraybuffer';
+  const byteTypes=wantBytes && context ? vm.runInContext('({ArrayBuffer,Uint8Array})',context) : {ArrayBuffer,Uint8Array};
+  const nativeData=buf=>{ if(!wantBytes) return buf.toString('utf8'); const view=new byteTypes.Uint8Array(buf.length); view.set(buf); return opts.format==='arraybuffer'?view.buffer:view; };
   const lib = U.protocol === 'http:' ? http : https;
   if (NETLOG) console.log(`[net #${id}] ${method} ${url.slice(0,120)}`);
   if (process.env.NETFULL && new RegExp(process.env.NETFULL).test(url)) { try{ require('fs').appendFileSync((process.env.NETFLIX_TV_RUNTIME_DIR + '/netfull.log'), `\n#${id} ${method} ${url}\n${body==null?'':(typeof body==='string'?body:Buffer.from(body).toString())}\n`); }catch{} }
   const t0 = Date.now();
   const req = lib.request({ method, hostname:U.hostname, port:U.port||(U.protocol==='http:'?80:443),
-    path:U.pathname+U.search, headers, rejectUnauthorized:true, timeout: (opts.timeout&&opts.timeout.overall)||30000 }, (res)=>{
+    path:U.pathname+U.search, headers, rejectUnauthorized:true, timeout:remaining }, (res)=>{
+    for(let i=0;i<res.rawHeaders.length;i+=2) if(/^set-cookie$/i.test(res.rawHeaders[i])) jarSet(res.rawHeaders[i+1]);
+    let next;
+    try { next=nextHttpRedirect({url:U.href,status:res.statusCode,location:res.headers.location,method,headers,body,redirects:redirectState && redirectState.hops || 0}); }
+    catch(error) {
+      res.resume(); safeRuntimeStatus('network-error.json','redirect',error.code || 'HTTP_REDIRECT_FAILED');
+      cb({statusCode:999,url,finalURL:url,headers:[],data:wantBytes?new Uint8Array(0):'',errorcode:2,errorgroup:1,reason:'GENERICERROR',duration:Date.now()-t0}); return;
+    }
+    if(next) {
+      if(isPolicyRequest){const target=new URL(next.url);safeRuntimeStatus('policy-redirect.json','redirect',res.statusCode,{destination:/\.js$/.test(target.pathname)?'script':/login/i.test(target.pathname)?'login':'other',sameHost:target.hostname===U.hostname,origin:target.origin,pathTemplate:target.pathname.replace(/[A-Za-z0-9_-]{20,}|\d{5,}/g,':opaque')});}
+      handedOff=true; clearTimeout(overallTimer); res.resume();
+      if(jar.size) for(const key of Object.keys(next.headers)) if(/^cookie$/i.test(key)) delete next.headers[key];
+      const nextOptions={...opts,url:next.url,uri:undefined,method:next.method,requestMethod:next.method,headers:next.headers,data:next.body,body:undefined,post:undefined};
+      redirectRequest=httpLoad(nextOptions,result=>cb({...result,url,finalURL:result.finalURL||next.url,duration:Date.now()-t0}),{hops:(redirectState && redirectState.hops || 0)+1,deadline,policy:isPolicyRequest});
+      return;
+    }
     const chunks = [];
     res.on('data', d=>chunks.push(d));
     res.on('end', ()=>{
-      const buf = Buffer.concat(chunks);
+      let buf;
+      try { buf = decodeHttpContent(Buffer.concat(chunks),res.headers['content-encoding']); }
+      catch(error) {
+        safeRuntimeStatus('network-status.json','decode',error.code || 'HTTP_CONTENT_DECODE_FAILED');
+        if(cb) cb({statusCode:999,url,finalURL:url,headers:[],data:wantBytes?new Uint8Array(0):'',errorcode:2,errorgroup:1,reason:'GENERICERROR',duration:Date.now()-t0});
+        return;
+      }
+      safeRuntimeStatus('network-status.json','response',res.statusCode,{compressed:Boolean(res.headers['content-encoding']),decodedBytes:buf.length,category:/uiboot\.netflix\.com$/.test(U.hostname)?'policy':/router|pathEvaluator|graphql/i.test(U.pathname)?'catalog':'service'});
+      if(isPolicyRequest) { let policyObject=false; try{const parsed=JSON.parse(buf.toString('utf8'));policyObject=Boolean(parsed && parsed.ui && parsed.uibootdata);}catch{} safeRuntimeStatus('policy-status.json','response',res.statusCode,{decodedBytes:buf.length,jsonPolicy:policyObject,contentType:/json/i.test(res.headers['content-type']||'')?'json':/javascript/i.test(res.headers['content-type']||'')?'script':/html/i.test(res.headers['content-type']||'')?'html':'other'}); }
+      if(res.statusCode===200) rememberUiPolicy(U,buf,isPolicyRequest);
       const hdrArr = []; for (let i=0;i<res.rawHeaders.length;i+=2) hdrArr.push(res.rawHeaders[i]+': '+res.rawHeaders[i+1]);
-      for (let i=0;i<res.rawHeaders.length;i+=2) if (/^set-cookie$/i.test(res.rawHeaders[i])) jarSet(res.rawHeaders[i+1]);
       const resp = { statusCode: res.statusCode, url, finalURL: url, headers: hdrArr,
-        data: wantBytes ? new Uint8Array(buf) : buf.toString('utf8'),
+        data: nativeData(buf),
         json: opts.format==='jsonstream' ? parseJsonStream(buf.toString('utf8')) : undefined,
         duration: Date.now()-t0, errorcode:'SUCCESS', reason:'SUCCESS', socketReused:false, sslSessionResumed:false, connect: Date.now()-t0 };
       if (process.env.LANGDBG && /\/graphql|pathEvaluator/.test(url)) { try{ fs.appendFileSync((process.env.NETFLIX_TV_RUNTIME_DIR + '/langresp.txt'), '\n#'+id+' '+method+' '+url+'\nREQ '+(body==null?'':(typeof body==='string'?body:Buffer.from(body).toString())).slice(0,1500)+'\nRESP '+res.statusCode+' '+buf.toString('utf8').slice(0,300000)+'\n'); }catch{} }
@@ -295,12 +382,16 @@ function httpLoad(opts, cb){
     });
   });
   req.on('error', (e)=>{ globalThis.__lastNetErr = Date.now(); if(NETLOG) console.log(`[net #${id}] ERR ${e.message}`);
+    if(handedOff) return;
+    safeRuntimeStatus(isPolicyRequest?'policy-status.json':'network-error.json','transport',typeof e.code==='string' && /^[A-Z_0-9]{1,60}$/.test(e.code)?e.code:'NETWORK_REQUEST_FAILED');
     if (cb) cb({ statusCode:999, url, finalURL:url, headers:[], data: wantBytes?new Uint8Array(0):'',
       errorcode:2, errorgroup:1, reason:'GENERICERROR', errorString:e.code||'', nativeErrorCode:e.code||'', duration:Date.now()-t0 }); });   // nrdjs so classifica como erro de REDE (transitorio, sem deslogar) se errorgroup/errorcode forem NUMEROS; strings => 'permanent-failure' => SURPRISE-LOGOUT apaga os cookies
   req.on('timeout', ()=>{ req.destroy(new Error('timeout')); });
+  overallTimer=setTimeout(()=>req.destroy(Object.assign(new Error('timeout'),{code:'ETIMEDOUT'})),remaining);
+  overallTimer.unref && overallTimer.unref();
   if (body!=null) req.write(typeof body==='string'?body:Buffer.from(body));
   req.end();
-  return { id, cancel(){ try{req.destroy();}catch{} } };
+  return { id, cancel(){ if(U.hostname==='uiboot.netflix.com')safeRuntimeStatus('policy-timing.json','cancel','CANCELLED',{elapsedMs:Date.now()-t0}); responded=true; clearTimeout(overallTimer); try{ if(redirectRequest) redirectRequest.cancel(); else req.destroy(); }catch{} } };
 }
 
 const missing = new Map();
@@ -328,6 +419,7 @@ function fmt(x, depth){
 }
 function deepfmt(x){ const seen=new Set(); try{ return JSON.stringify(x,(k,v)=>{ if(v && typeof v==='object' && typeof v.message==='string' && v.stack) return {error:v.message,stack:String(v.stack).split('\n').slice(0,6)}; if(typeof v==='object'&&v){ if(seen.has(v))return '[circ]'; seen.add(v);} return v; }).slice(0,1500);}catch{return String(x);} }
 function uilog(level){ return (...a)=>{ if(process.env.DEEPLOG && a.some(x=>x&&typeof x==='object'&&x.constructor&&x.constructor.name!=='Object'?false:false)){}
+    if(level==='error') recordRuntimeException(a,'ui');
     if(process.env.DEEPLOG && a.some(x=>typeof x==='string'&&/failed/.test(x))) console.log('[deep]', a.map(x=>typeof x==='object'?deepfmt(x):x).join(' '));
     if(UILOG||level==='error'){ try{ console.log('[ui:'+level+']', a.map(fmt).join(' ').slice(0,500)); }catch{}
   if(level==='error' && process.env.STOPERR==='1'){ const e=a.find(x=>x&&(x.stack||x instanceof Error)); console.log('\n[NATIVE STACK]\n'+(e?e.stack:new Error('marker').stack)); process.exit(3); } } }; }
@@ -425,7 +517,8 @@ function makeGibbon(){
         if (typeof v!=='string') return v; const w=this, st=this.textStyle||{};
         return { contents:v, richText:!!st.richText, wrap:st.wrap, maxLines:st.maxLines, truncation:st.truncation,
           info(cb){ setImmediate(()=>{ try{ ensureLayout(); const L=w.__L, pd=padOf(w), k=sceneScale(), width=(L?L.w:num(w.__p.width,0))-pd.l-pd.r;
-                        const out=[{ runs:[{ clusters:[0, Math.max(0,v.length-1)], item:{ attribute:{ style:st } }, type:0 }] }];   // linha unica (nomes de perfil); quebra em varias linhas ainda nao implementada
+                        const visibleText=st.richText?parseRichText(v).text:v;
+                        const out=[{ runs:[{ clusters:[0, Math.max(0,visibleText.length-1)], item:{ attribute:{ style:st } }, type:0 }] }];   // linha unica (nomes de perfil); quebra em varias linhas ainda nao implementada
             cb({ layout:{ lines:out } }); }catch(e){ console.log('[text.info THROW]', e&&e.stack||e); } }); } };
       },
       set(v){ if (v && typeof v==='object') { if (v.contents!==undefined) this.__p.text=v.contents; } else this.__p.text=v; } });
@@ -516,12 +609,12 @@ function makeGibbon(){
       garbageCollect(){}, collectGarbage(){},
       __evl: {},
       addEventListener(n,f){ (G.__evl[n]||(G.__evl[n]=[])).push(f); }, removeEventListener(n,f){ const a=G.__evl[n]; if(a){ const i=a.indexOf(f); if(i>=0) a.splice(i,1); } },
-      load:(opts,cb)=>{ if(process.env.LOADDBG&&/router/.test(String(opts&&opts.url))) console.log('[LOADDBG] cb=', String(cb).slice(0,900)); return httpLoad(opts,cb); },
+      load:(opts,cb)=>{ try{return httpLoad(opts,cb);}catch(error){recordRuntimeException(error,'native-load');if(cb)setImmediate(()=>cb({statusCode:999,headers:[],data:'',errorcode:2,errorgroup:1,reason:'GENERICERROR'}));return{cancel(){}};} },
       stopLoad:(v)=>{ try{ v&&v.cancel&&v.cancel(); }catch{} },
       loadScript:(opts,cb)=>{
         const fn = fnameFromOpts(opts) || (/error-text\/config\.text\.lruderrorpage\./.test(String(opts&&opts.url)) ? path.basename(String(opts.url)) : null);
         if (process.env.SCRIPTLOG) console.log('[loadScript opts]', JSON.stringify(opts).slice(0,400));
-        const ok = fn ? loadChunk(fn, opts && opts.url) : false;
+        const ok = fn ? loadChunk(fn, opts && opts.url, opts && opts.headers) : false;
         console.log('[loadScript]', fn, ok?'OK':'FALHOU');
 
         const SUCCESS = nrdpReal.network.ERRORCODE.SUCCESS;
@@ -610,7 +703,7 @@ const nrdpReal = {
     __uiVersion:'', setUIVersion(v){ this.__uiVersion=v; }, getUIVersion(){ return this.__uiVersion; },
     version:{ gibbon:{ scriptEngine:'v8', string:'2024.3' },
       components:{ platform:{ platformVersion:'2024.3', platformSystem:'Linux', platformType:'gibbon', platformName:'Darwin' }, gibbon:{ string:'2024.3', major:2024, minor:3, patch:0, rev:0, scriptEngine:'v8' } } },
-    capability: new Proxy({},{ get(_t,k){ if(typeof k!=='string') return undefined; if(k==='videoProfiles') return globalThis.__CA.from(['playready-h264bpl30-dash','playready-h264mpl30-dash','playready-h264mpl31-dash','playready-h264hpl30-dash','playready-h264hpl31-dash','playready-h264mpl40-dash','playready-h264hpl40-dash']); if(k==='audioProfiles') return globalThis.__CA.from(['heaac-2-dash','heaac-2hq-dash']); if(/(Profiles|Capabilities)$/.test(k)) return globalThis.__CA.from([]); if(/PoolSize$/.test(k)) return 8*1048576; if(k==='screensaverTimeoutDuration' && process.env.SSTIMEOUT) return +process.env.SSTIMEOUT; if(k==='voiceRoutingTokenType') return ''; if(/^(isPanel|hasMicrophone|hasNetflixButton|lowLatencyPlayer|vaatPlayer)$/.test(k)) return false; return true; } }),
+    capability: new Proxy({},{ get(_t,k){ if(typeof k!=='string') return undefined; if(k==='videoProfiles') return globalThis.__CA.from(VIDEO_PROFILES); if(k==='audioProfiles') return globalThis.__CA.from(['heaac-2-dash','heaac-2hq-dash']); if(/(Profiles|Capabilities)$/.test(k)) return globalThis.__CA.from([]); if(k==='streamingBufferPoolSize') return STREAMING_POOL_BYTES; if(/PoolSize$/.test(k)) return LEGACY_POOL_BYTES; if(k==='screensaverTimeoutDuration' && process.env.SSTIMEOUT) return +process.env.SSTIMEOUT; if(k==='voiceRoutingTokenType') return ''; if(/^(isPanel|hasMicrophone|hasNetflixButton|lowLatencyPlayer|vaatPlayer)$/.test(k)) return false; return true; } }),
   },
   storage: {
     NO_DEVICE_ACCOUNT: 'NO_DEVICE_ACCOUNT',
@@ -695,6 +788,22 @@ sandbox.globalThis = sandbox; sandbox.self = sandbox; sandbox.window = sandbox; 
 sandbox.nrdp = nrdp;
 sandbox.__recordPlaybackRepresentations = tracks => recordPlaybackRepresentations(process.env.NETFLIX_TV_RUNTIME_DIR, tracks);
 sandbox.__recordPlaybackSelection = stream => recordPlaybackSelection(process.env.NETFLIX_TV_RUNTIME_DIR, stream);
+sandbox.__recordBufferPolicy = input => bufferPolicy.record(input);
+sandbox.__recordRuntimeFault = (error,scope) => recordRuntimeException(error,scope);
+sandbox.__stageNativeProfileSettings = proof => {
+  const result=profileSettings.stage({...proof,scope:{NetflixId:jar.get('NetflixId'),SecureNetflixId:jar.get('SecureNetflixId')},injected:injectedProfileSettings||false});
+  safeRuntimeStatus('profile-status.json','sync',result.reason,{
+    verified:result.verified,restartRequired:result.restartRequired,
+    settingType:proof && proof.userSettings ? typeof proof.userSettings.isKids : 'unavailable',
+    injectedSetting:!!injectedProfileSettings,
+    settingMatchesInjected:!!injectedProfileSettings && !!proof && !!proof.userSettings && proof.userSettings.isKids===injectedProfileSettings.isKids,
+  });
+  if(result.restartRequired && !globalThis.__profileSettingsReloadPending) {
+    globalThis.__profileSettingsReloadPending=true;
+    setImmediate(()=>{if(globalThis.__reloadAsMember)globalThis.__reloadAsMember('retry');});
+  }
+  return Boolean(result.restartRequired || injectedProfileSettings && !result.verified);
+};
 if (!process.env.NOBOOTURL) nrdpReal.bootURL = 'http://localcontrol.netflix.com/js/boot.js';   // a tela de erro "Repetir"/auto-retry recarrega a URL de boot (aqui = reiniciar o host)
 Object.defineProperty(nrdpReal, 'boot', { configurable:true, enumerable:false, get(){ return /localcontrol\.netflix\.com\/js\/error\.js/.test(String(nrdpReal.gibbon.__loc||'')) ? { addEventListener(){}, removeEventListener(){}, makeAppbootRequest(){ setImmediate(()=>globalThis.__reloadAsMember('retry')); } } : undefined; } });   // modulo de boot nativo (retry automatico = bootar de novo) (a tela de erro so registra 'appreloadfailed')
 if (/localcontrol\.netflix\.com\/js\/error\.js/.test(String(nrdpReal.gibbon.__loc||''))) Object.defineProperty(nrdp.device.SDKVersion, 'ui', { configurable:true, enumerable:true, get(){ return { width:1920, height:1080 }; } });   // so a tela de erro (AUI antiga) le o tamanho da UI p/ escalar 1280x720 -> cena
@@ -717,8 +826,15 @@ sandbox.performance = performance; if (process.env.HALTI !== '0') {
 sandbox.AbortController = AbortController; sandbox.AbortSignal = AbortSignal;
 sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder; sandbox.URL = URL; sandbox.URLSearchParams = URLSearchParams;
 
-let code = fs.readFileSync(scriptFile,'utf8');
-const uiPreferencePlan = label === 'darwinBootstrap.js' ? prepareUiPreference(code, BUILD, process.env.NETFLIX_TV_UI_MODE || 'service', status => {
+const originalSource=fs.readFileSync(scriptFile,'utf8');
+let code = originalSource;
+if(label==='darwinBootstrap.js' && require('crypto').createHash('sha256').update(code).digest('hex')==='1dc2eec1a85846bb4462f39dc486dae258126144ebea3a80ad116da4533ca1d1') {
+  const fatal='t.default=function(e){var t,d,c,f,p,m,v';
+  if(code.split(fatal).length===2) code=code.replace(fatal,'t.default=function(e){globalThis.__recordRuntimeFault(e,"startup");var t,d,c,f,p,m,v');
+  const handled='r.logAsHandledException=function(){return(0,(i||(i=n(963575))).notifyHandledExceptionLogger)(this),this}';
+  if(code.split(handled).length===2) code=code.replace(handled,'r.logAsHandledException=function(){globalThis.__recordRuntimeFault(this,"handled");return(0,(i||(i=n(963575))).notifyHandledExceptionLogger)(this),this}');
+}
+const uiPreferencePlan = label === 'darwinBootstrap.js' ? prepareUiPreference(originalSource, BUILD, process.env.NETFLIX_TV_UI_MODE || 'service', status => {
   try { fs.writeFileSync(path.join(process.env.NETFLIX_TV_RUNTIME_DIR, 'ui-preference.json'), JSON.stringify(status), { mode: 0o600 }); } catch {}
 }) : null;
 if (uiPreferencePlan) {
@@ -875,7 +991,7 @@ context = vm.createContext(sandbox);
 globalThis.__CA = vm.runInContext('Array', context); globalThis.__CO = vm.runInContext('Object', context);
 WCRY.setRealm({ ArrayBuffer: vm.runInContext('ArrayBuffer', context), Uint8Array: vm.runInContext('Uint8Array', context) });
 try { runCached(code, label||'darwinBootstrap.js', 10000); }
-catch(e){ err=e; console.log('[startUI ERRO]', label, e&&e.message, String(e&&e.stack).split('\n').slice(0,process.env.ERRTEST?12:4).join(' | ')); }
+catch(e){ err=e; recordRuntimeException(e,'startup'); }
 
 if (sandbox.webpackJsonp && typeof sandbox.webpackJsonp.push === 'function') {
   const origPush = sandbox.webpackJsonp.push.bind(sandbox.webpackJsonp);
@@ -914,10 +1030,12 @@ function runCached(code, filename, timeout){
 function fetchScript(url){
   if (/^https?:\/\/localcontrol\.netflix\.com\/js\/error\.js(\?|$)/.test(url)) return path.join(ASSETS, 'splash/error.js');   // tela de erro nativa (asset local do APK)
 
-  const local = path.join(REL, 'ext', 'ui_' + require('crypto').createHash('sha1').update(String(url).replace(/\?.*$/, '')).digest('hex').slice(0,12) + '.js');
-  if (!fs.existsSync(local)) { fs.mkdirSync(path.dirname(local), { recursive:true });
-    try { cp.execFileSync('curl', ['-sfL','-o',local,url], { timeout:60000 }); } catch(e){ console.log('[reload] ERRO baixando', url); try{fs.unlinkSync(local);}catch{} return null; } }
-  return local;
+  try {
+    const expectedSha256=policyScriptHashes.get(url);
+    if(process.env.REAL_UIBOOT==='1' && /\/darwinBootstrap\.js(?:\?|$)/.test(url) && !expectedSha256) throw Object.assign(new Error('Missing policy hash'),{code:'POLICY_SCRIPT_HASH_REQUIRED'});
+    return scriptAssets.load({url,expectedSha256}).file;
+  }
+  catch(error) { safeRuntimeStatus('script-status.json','redirect',error.code || 'SCRIPT_LOAD_FAILED'); return null; }
 }
 function setupReload(){ nrdpReal.gibbon.onLocationChange = (url)=>{
   if (globalThis.__signoutPending) { setImmediate(()=>globalThis.__reloadAsMember('logout')); return; }
@@ -932,7 +1050,7 @@ function setupReload(){ nrdpReal.gibbon.onLocationChange = (url)=>{
     if (/localcontrol\.netflix\.com\/js\/error\.js/.test(nrdpReal.gibbon.__loc)) { nrdpReal.gibbon.fonts.initialized = true; nrdpReal.gibbon.localeInfo = (n)=>({ name:String(n), direction: /^(ar|he|fa|ur)(-|$)/.test(String(n)) ? 'rtl' : 'ltr' }); }   // so a tela de erro (AUI antiga) usa; definir sempre quebra o AUI de login
     for (const k of Object.keys(nrdpReal)) if (!PRISTINE.has(k)) { try{ delete nrdpReal[k]; }catch{} }
     delete nrdpReal.js; delete nrdpReal.bridgeAdapter; delete nrdpReal.BRIDGE_ADAPTER_HAS_RUN; delete nrdpReal.nrdjs; nrdpReal.__ev = {}; nrdpReal.device.__ev = {}; nrdpReal.gibbon.scene._widget = null;
-    BOOT = startUI(f, 'aui.js'); sandbox = BOOT.sandbox; err = BOOT.err;
+    BOOT = startUI(f, /\/ql\/.*\/darwinBootstrap\.js(?:\?|$)/.test(nrdpReal.gibbon.__loc) ? 'darwinBootstrap.js' : 'aui.js'); sandbox = BOOT.sandbox; err = BOOT.err;
   });
 };
 }
@@ -1027,8 +1145,8 @@ function textParams(n){
   const st = n.textStyle || {}; const L=n.__L; const w = L?L.w:num(p.width,0), h = L?L.h:num(p.height,0); if (w<=0 || h<=0) return null;
   const k = sceneScale(); if (__E.TXTNONASCII && /[^\x00-\x7f]/.test(txt)) console.log('[txtna]', JSON.stringify(txt), [...txt].filter(c=>c.charCodeAt(0)>127).map(c=>'U+'+c.codePointAt(0).toString(16)).join(' '), JSON.stringify(n.textStyle&&{f:n.textStyle.family,s:n.textStyle.size,w:n.textStyle.weight})); if (__E.TXTDBG && txt.startsWith(__E.TXTDBG)) console.log('[txtdbg]', JSON.stringify({txt,st:n.textStyle,L:n.__L,self:{maxW:n.maxWidth,maxH:n.maxHeight,pw:(n.__p||{}).width,ph:(n.__p||{}).height,pad:n.padding,lay:n.layout,ls:n.layoutStretch,minW:n.minWidth,minH:n.minHeight,sp:n.layoutSpacing},par:n.__parent?{pad:n.__parent.padding,lay:n.__parent.layout,ls:n.__parent.layoutStretch,minW:n.__parent.minWidth,p:n.__parent.__p&&{w:n.__parent.__p.width,h:n.__parent.__p.height}}:null}));
   if (__E.TXTDBG && txt.startsWith(__E.TXTDBG)) { const ch=[]; let a=n.__parent; for(let i=0;i<5&&a;i++,a=a.__parent) ch.push({nm:(a.__p||{}).name,L:a.__L,lay:a.layout&&a.layout.layout+':'+a.layout.align,pw:(a.__p||{}).width,pad:a.padding,minW:a.minWidth,maxW:a.maxWidth,kids:(a.children||[]).map(k=>({nm:(k.__p||{}).name,L:k.__L}))}); console.log('[txtchain]', JSON.stringify({L:n.__L,ch})); }
-  const pdd=padOf(n); return { letterSpacing:LSP(n), firstLine:num(n.textFirstLine!==undefined?n.textFirstLine:p.textFirstLine,0)||undefined, rich:!!st.richText, fontsBold:st.richText?fontsFor(st.family,'bold',st.style):undefined, fonts:fontsFor(st.family, st.weight, st.style), maxLines:st.maxLines, padL:pdd.l, padR:pdd.r, padT:pdd.t+((n.__p&&n.__p.name)==='prompt'?9:0), padB:pdd.b, w:Math.ceil(w), h:Math.ceil(h), text:txt, rich:st.richText, family:st.family, size:(st.size||16)*k, weight:st.weight, color:st.color, align:(Array.isArray(st.align)?st.align.join(' '):st.align), wrap:!!st.wrap, maxLines:st.maxLines,
-    lineHeight: st.lineHeight ? st.lineHeight*k : undefined, shadow: st.shadow ? { color:st.shadow.color, offsetX:(st.shadow.offsetX||0)*k, offsetY:(st.shadow.offsetY||0)*k } : undefined };
+  const pdd=padOf(n); return prepareRichTextRequest({ letterSpacing:LSP(n), firstLine:num(n.textFirstLine!==undefined?n.textFirstLine:p.textFirstLine,0)||undefined, rich:!!st.richText, fontsBold:st.richText?fontsFor(st.family,'bold',st.style):undefined, fontsItalic:st.richText?fontsFor(st.family,st.weight,'italic'):undefined, fontsBoldItalic:st.richText?fontsFor(st.family,'bold','italic'):undefined, fonts:fontsFor(st.family, st.weight, st.style), maxLines:st.maxLines, padL:pdd.l, padR:pdd.r, padT:pdd.t+((n.__p&&n.__p.name)==='prompt'?9:0), padB:pdd.b, w:Math.ceil(w), h:Math.ceil(h), text:txt, family:st.family, size:(st.size||16)*k, weight:st.weight, style:st.style, color:st.color, align:(Array.isArray(st.align)?st.align.join(' '):st.align), wrap:!!st.wrap, maxLines:st.maxLines, truncation:st.truncation,
+    lineHeight: st.lineHeight ? st.lineHeight*k : undefined, shadow: st.shadow ? { color:st.shadow.color, offsetX:(st.shadow.offsetX||0)*k, offsetY:(st.shadow.offsetY||0)*k } : undefined });
 }
 
 let syncH = null;
@@ -1059,13 +1177,13 @@ try { if (!__E.NOMEASCACHE) for (const [k,v] of Object.entries(JSON.parse(fs.rea
 function measSaveSoon(){ __measDirty = true; if (__measT) return; __measT = setTimeout(()=>{ __measT = null; if (!__measDirty) return; __measDirty = false; try { if (measCache.size > 200000) return; fs.writeFileSync(MEAS_FILE + '.tmp', JSON.stringify(Object.fromEntries([...measCache].filter(([,v])=>v && (v.width>0||v.height>0))))); fs.renameSync(MEAS_FILE + '.tmp', MEAS_FILE); } catch {} }, 10000); __measT.unref(); }
 function measureTextSync(text, opts){
   if(__E.MEASLOG) console.log('[measureText]', JSON.stringify(text).slice(0,300), JSON.stringify(opts));
-  const fk = ((typeof text==='object' && text) ? JSON.stringify(text) : String(text)) + '|' + fontEpoch + '|' + fontReg.length;   // chave barata ANTES do trabalho pesado (a UI mede o mesmo texto a cada tick)
+  const fk = ((typeof text==='object' && text) ? JSON.stringify(text) : String(text)) + '|' + JSON.stringify(opts || {}) + '|' + fontEpoch + '|' + fontReg.length;
   const fh = measFast.get(fk); if (fh) return fh;
   const r0 = measureTextSync0(text, opts); if (r0 && (r0.width>0 || r0.height>0)) measFast.set(fk, r0); return r0;
 }
 function measureTextSync0(text, opts){
-  const st = (typeof text==='object' && text) ? text : { text:String(text) };
-  const o = Object.assign({ op:'measure', text:'', size:16 }, st); o.fonts = fontsFor(o.family, o.weight, o.style); if (o.rich) o.fontsBold = fontsFor(o.family, 'bold', o.style);
+  const st = Object.assign({}, opts, (typeof text==='object' && text) ? text : { text:String(text) });
+  let o = Object.assign({ op:'measure', text:'', size:16 }, st); o.rich = o.rich ?? o.richText; o.fonts = fontsFor(o.family, o.weight, o.style); if (o.rich) { o.fontsBold = fontsFor(o.family, 'bold', o.style); o.fontsItalic = fontsFor(o.family, o.weight, 'italic'); o.fontsBoldItalic = fontsFor(o.family, 'bold', 'italic'); } o = prepareRichTextRequest(o);
   const key = JSON.stringify(o); if (measCache.has(key)) return measCache.get(key);
   let r = { width:0, height:0 };
   try { const j0 = syncCall(o); if (j0 && j0.ok) { r={ width:j0.width, height:j0.height, lines:j0.lines }; measCache.set(key, r); if (r.width>0||r.height>0) measSaveSoon(); return r; } } catch(e){ syncH=false; }
@@ -1411,13 +1529,18 @@ if (root) (function walk(w,depth,card,btn){
       if (roundPin) lines.push(`R ${(p.name==='BorderBox'?8:4)*sceneScale()} 0 00000000 ${col.toString(16).padStart(8,'0')} 0 0 0 0 1`);
       if (roundTag) lines.push(`R ${4*sceneScale()} 0 00000000 ${col.toString(16).padStart(8,'0')} 0 0 0 0 1`);
       if (/^video-footer/.test(p.name||'')) btn=true;
-      const inCards = ANC.includes('collection') || ANC.includes('collection-wrapper') || ANC.includes('listcontainer') || ANC.includes('seasonList');   // cards das fileiras da home: quadrados
-      const ringBrowse = (ANC.includes('browse')||ANC.includes('gallery')||ANC.includes('browseAnimation')||ANC.includes('details')||ANC.includes('edpView')) && (p.name==='FocusRing'||ANC.includes('FocusRing')||/FocusRing/.test(p.name||''));   // anel de foco dos cards: fino e sem cantos
+      const inCards = ANC.includes('collection') || ANC.includes('collection-wrapper') || ANC.includes('listcontainer') || ANC.includes('seasonList');
+      const ringBrowse = (ANC.includes('browse')||ANC.includes('gallery')||ANC.includes('browseAnimation')||ANC.includes('details')||ANC.includes('edpView')) && (p.name==='FocusRing'||ANC.includes('FocusRing')||/FocusRing/.test(p.name||''));
       if (!inCards && hh>150 && ww>150) { const cr0=findCardRadius(w, ww, hh); if (cr0) card={ r:cr0, w:ww, h:hh }; }
       if (/TallPanelBoxshot|PeekPanelBoxshot/.test(String(p.name||''))) card={ r:16, w:ww, h:hh };
-      if (!inCards && card && !(num(p.cornerRadius,0)>0) && !w.__effect && (p.image||p.backgroundImage) && ww>=0.9*card.w && hh>=0.9*card.h) lines.push(`K ${card.r*sceneScale()}`);
-      { let cr = p.cornerRadius; if (cr && typeof cr==='object') cr = Math.max(num(cr.topLeft,0),num(cr.topRight,0),num(cr.bottomLeft,0),num(cr.bottomRight,0)); if (typeof cr==='number' && cr>0 && !inCards) lines.push(`K ${cr*sceneScale()}`); }
+      // Preserve the original rounded-image wrapper before emitting viewer geometry.
+      const cornerInput=p.cornerRadius!==undefined?p.cornerRadius:(p.radius!==undefined?p.radius:w.radius);
+      const cornerShape=require('../core/corner-radius.cjs').normalizeCornerRadius(cornerInput,ww,hh,sceneScale());
+      const cornerCropToSize=cornerShape.clipToSize || Boolean(p.backgroundImage && p.backgroundImage.cropToSize===true);
       let kPush=0;
+      if (!inCards && card && cornerInput===undefined && !w.__effect && (p.image||p.backgroundImage) && ww>=0.9*card.w && hh>=0.9*card.h) { kPush=card.r*sceneScale(); lines.push(`K ${kPush}`); }
+      if (cornerInput!==undefined) { kPush=cornerShape.scaledRadius; lines.push(`K ${kPush}`); }
+      if (cornerCropToSize && p.clip!==true) lines.push('C 1');
       /* avatar de perfil: cantos QUADRADOS (como o original) */
 
       if (p.clip === true) lines.push('C 1');
@@ -1429,19 +1552,22 @@ if (root) (function walk(w,depth,card,btn){
         const rad=fill&&fill.type==='radial'; const b=rad?(fill.center||[0.5,0.5]):(fill&&fill.beginPosition||[0,0]), e2=rad?(fill.radius||[1,1]):(fill&&fill.endPosition||[0,1]);
         if (__E.RINGDBG) console.log('[ring ep]', p.name, 'anc='+ANC.slice(-4).join('>'), Math.round(ww)+'x'+Math.round(hh), 'rad='+ep.radius, 'sw='+ep.strokeWidth, 'browse='+ringBrowse, 'av='+avRing);
         const stdRing = !roundBtn2 && num(ep.strokeWidth,0)>=3 && !ANC.some(n=>/landing/i.test(n));   // contornos de foco: PADRAO do avatar (quadrado, traco 3.5); excecao: cards da tela inicial (landing)
-        lines.push(`R ${stdRing ? 0 : ringBrowse ? 0 : roundBtn2 ? Math.min(Math.min(ww,hh)/2, 8*sceneScale()) : (avRing?0:num(ep.radius,0)*sceneScale())} ${stdRing ? 4.5 : ringBrowse ? 5 : Math.max(0,num(ep.strokeWidth,0)*sceneScale()-((!roundBtn2&&ANC.includes('profiles-list'))?2.5:0))} ${hex(ep.strokeColor)} ${fc} ${g} ${b[0]} ${b[1]} ${e2[0]} ${e2[1]}${gl}`);
+        const effectRadius=require('../core/corner-radius.cjs').normalizeCornerRadius(ep.radius!==undefined?ep.radius:cornerInput,ww,hh,sceneScale()).scaledRadius;
+        lines.push(`R ${effectRadius} ${stdRing ? 4.5 : ringBrowse ? 5 : Math.max(0,num(ep.strokeWidth,0)*sceneScale()-((!roundBtn2&&ANC.includes('profiles-list'))?2.5:0))} ${hex(ep.strokeColor)} ${fc} ${g} ${b[0]} ${b[1]} ${e2[0]} ${e2[1]}${gl}`);
         if (!__E.NOINSH && (stdRing || ringBrowse)) lines.push(`H ${8*sceneScale()} 0.4`);
         { const isRed = hex(ep.fill)==='e50914ff' || fc==='e50914ff'; const pill = num(ep.radius,0)*sceneScale()*2 >= hh-1; if (pill && hh>=80) lines.push(`J ${(hh-(+__E.BTN_H||64))/2}`); } }
       if (__E.LOGODBG) { const io=p.image||p.backgroundImage; const u=io&&io.url; const e=u&&imgCache.get(typeof u==='object'?u.url:u); if (e&&e.state==='ready'&&e.w>=150&&e.w<=700&&e.h<=400) { const par=w.__parent; console.log('[logodbg]', JSON.stringify({io:Object.assign({},io,{url:String(io.url).slice(-30)}),wk:Object.keys(w).filter(k=>!/^(__|children|id|_)/.test(k)).slice(0,30),name:p.name,img:[e.w,e.h],L:w.__L,pw:p.width,ph:p.height,x:p.x,y:p.y,sr:io.sourceRect,par:par&&{lay:par.layout,pw:par.__p&&par.__p.width,ph:par.__p&&par.__p.height,pad:par.padding,L:par.__L},ls:w.layoutStretch,minW:w.minWidth,minH:w.minHeight,maxW:w.maxWidth,maxH:w.maxHeight})); } }
       let dynRing=null; { const u0=p.image&&p.image.url; const us=typeof u0==='object'?(u0&&u0.url):u0; if (typeof us==='string' && /dynimoImage/.test(us) && /recipeType=StyledRectangle/.test(us)) { try{ const dp=JSON.parse(decodeURIComponent((/dynimoParams=([^&]+)/.exec(us)||[])[1]||'{}')); dynRing=JSON.parse(dp.effectParams||'{}'); }catch{} } }
       if (dynRing && __E.RINGDBG) console.log('[ring dyn]', p.name, 'anc='+ANC.slice(-4).join('>'), Math.round(ww)+'x'+Math.round(hh), 'rad='+dynRing.radius, 'sw='+dynRing.strokeWidth, 'browse='+ringBrowse, 'av='+avRing);
-      if (dynRing) { const hx=c=>packColor(c).toString(16).padStart(8,'0'); const stdD = num(dynRing.strokeWidth,0)>=3 && !ANC.some(n=>/landing/i.test(n)); const rd=(stdD||ringBrowse)?0:(avRing?0:Math.max(num(dynRing.radius,0), 8)*sceneScale()); lines.push(`R ${rd} ${stdD?4.5:ringBrowse?5:Math.max(0,num(dynRing.strokeWidth,0)*sceneScale()-(ANC.includes('profiles-list')?2.5:0))} ${hx(dynRing.strokeColor)} ${hx(dynRing.fill)} 0 0 0 0 1`); if (!__E.NOINSH && (stdD || ringBrowse)) lines.push(`H ${8*sceneScale()} 0.4`); }
+      if (dynRing) { const hx=c=>packColor(c).toString(16).padStart(8,'0'); const stdD = num(dynRing.strokeWidth,0)>=3 && !ANC.some(n=>/landing/i.test(n)); const rd=require('../core/corner-radius.cjs').normalizeCornerRadius(dynRing.radius!==undefined?dynRing.radius:cornerInput,ww,hh,sceneScale()).scaledRadius; lines.push(`R ${rd} ${stdD?4.5:ringBrowse?5:Math.max(0,num(dynRing.strokeWidth,0)*sceneScale()-(ANC.includes('profiles-list')?2.5:0))} ${hx(dynRing.strokeColor)} ${hx(dynRing.fill)} 0 0 0 0 1`); if (!__E.NOINSH && (stdD || ringBrowse)) lines.push(`H ${8*sceneScale()} 0.4`); }
 
       const lensOnlyBg = p.name==='HorizontalCardLensImage' && p.backgroundImage && p.image && (()=>{ const a=p.backgroundImage.url, b=p.image.url; return (typeof a==='object'?a&&a.url:a)===(typeof b==='object'?b&&b.url:b); })();
       for (const [obj, bg, wrapFade] of dynRing ? [] : (lensOnlyBg ? (lensPrev ? [[lensPrev,1],[p.backgroundImage,1,true]] : [[p.backgroundImage,1,lensImgOp!==null&&lensImgOp<0.999]]) : [[p.backgroundImage,1],[p.image,0]])) {
         if (wrapFade) { let kline=null; for (let q=lines.length-1;q>=0;q--) { if (lines[q].startsWith('W ')) break; if (lines[q].startsWith('K ')) { kline=lines[q]; break; } }   // o raio de canto da propria arte (calculado antes) tambem vale p/ o embrulho do fade: sem isso as pontas quadradas vazam do contorno
-          lines.push(`W ${depth+1} 0 0 ${ww} ${hh} 00000000 ${lensImgOp} 1`); if (kline) lines.push(kline); else { const cr0=(typeof p.cornerRadius==='number')?p.cornerRadius:0; if (cr0>0) lines.push(`K ${cr0*sceneScale()}`); } } const url = obj && obj.url; if (typeof(url&&url.url||url)==='string' && /icon-placeholder/.test(url.url||url)) continue; const im = url && getImage(typeof url==='object' ? url.url : url); if (im) { if (__E.IMGDBG && im.w && im.h && ww>0 && hh>0 && Math.abs((ww/hh)/(im.w/im.h)-1)>(+__E.IMGTH||0.15) && !(globalThis.__imgdbg=globalThis.__imgdbg||new Set()).has(im.file)) { globalThis.__imgdbg.add(im.file); console.log('[imgdbg]', ww+'x'+hh, 'img', im.w+'x'+im.h, JSON.stringify(Object.assign({},obj,{url:undefined})), String(w.__p&&w.__p.name), String(typeof obj.url==='object'?obj.url.url:obj.url).slice(0,200)); } if (__E.VIGDBG && /Vignette/.test(String(p.name))) console.log('[vig]', p.name, 'ww,hh='+Math.round(ww)+','+Math.round(hh), 'img='+im.w+'x'+im.h, 'scale='+imgScale(obj), 'halign='+obj.halign, 'valign='+obj.valign, 'x='+Math.round(num(p.x,0)), String(typeof obj.url==='object'?obj.url.url:obj.url).slice(0,110)); const sr = obj.sourceRect; const uv = (sr && sr.width>0 && sr.height>0 && im.w && im.h) ? ` ${(sr.x||0)/im.w} ${(sr.y||0)/im.h} ${sr.width/im.w} ${sr.height/im.h}` : ''; const lsc=(w.__logoScale||1)*imgScale(obj); const nw=((sr&&sr.width>0)?sr.width:im.w)*lsc, nh=((sr&&sr.height>0)?sr.height:im.h)*lsc;
-          if (nw>0 && nh>0 && obj.dynamicScale && ww>0 && hh>0) {   // dynamicScale: a imagem cobre o widget (cover), recortando o excesso, alinhada por halign/valign
+          lines.push(`W ${depth+1} 0 0 ${ww} ${hh} 00000000 ${lensImgOp} 1`); if (kline) lines.push(kline); else if(kPush>0) lines.push(`K ${kPush}`); if(cornerCropToSize) lines.push('C 1'); } const url = obj && obj.url; if (typeof(url&&url.url||url)==='string' && /icon-placeholder/.test(url.url||url)) continue; const im = url && getImage(typeof url==='object' ? url.url : url); if (im) { if (__E.IMGDBG && im.w && im.h && ww>0 && hh>0 && Math.abs((ww/hh)/(im.w/im.h)-1)>(+__E.IMGTH||0.15) && !(globalThis.__imgdbg=globalThis.__imgdbg||new Set()).has(im.file)) { globalThis.__imgdbg.add(im.file); console.log('[imgdbg]', ww+'x'+hh, 'img', im.w+'x'+im.h, JSON.stringify(Object.assign({},obj,{url:undefined})), String(w.__p&&w.__p.name), String(typeof obj.url==='object'?obj.url.url:obj.url).slice(0,200)); } if (__E.VIGDBG && /Vignette/.test(String(p.name))) console.log('[vig]', p.name, 'ww,hh='+Math.round(ww)+','+Math.round(hh), 'img='+im.w+'x'+im.h, 'scale='+imgScale(obj), 'halign='+obj.halign, 'valign='+obj.valign, 'x='+Math.round(num(p.x,0)), String(typeof obj.url==='object'?obj.url.url:obj.url).slice(0,110)); const sr = obj.sourceRect; const uv = (sr && sr.width>0 && sr.height>0 && im.w && im.h) ? ` ${(sr.x||0)/im.w} ${(sr.y||0)/im.h} ${sr.width/im.w} ${sr.height/im.h}` : ''; const lsc=(w.__logoScale||1)*imgScale(obj); const nw=((sr&&sr.width>0)?sr.width:im.w)*lsc, nh=((sr&&sr.height>0)?sr.height:im.h)*lsc;
+          const cornerCrop=bg && require('../core/corner-radius.cjs').cornerImageCrop(cornerShape,obj,{width:ww,height:hh,sourceWidth:im.w,sourceHeight:im.h,imageScale:lsc});
+          if (cornerCrop) lines.push(`I ${fileOf(im)} ${bg} ${cornerCrop.x} ${cornerCrop.y} ${cornerCrop.width} ${cornerCrop.height}`);
+          else if (nw>0 && nh>0 && obj.dynamicScale && ww>0 && hh>0) {   // dynamicScale: a imagem cobre o widget (cover), recortando o excesso, alinhada por halign/valign
             const asp=ww/hh; let cw=nw, ch=nh; if (nw/nh>asp) cw=nh*asp; else ch=nw/asp;
             const ha=String(obj.halign||'center'), va=String(obj.valign||'center');
             const sx0=((sr&&sr.x)||0)+(nw-cw)*(ha==='left'?0:ha==='right'?1:0.5), sy0=((sr&&sr.y)||0)+(nh-ch)*(va==='top'?0:va==='bottom'?1:0.5);
@@ -1456,7 +1582,7 @@ if (root) (function walk(w,depth,card,btn){
         const sr=obj.sourceRect, uv2=(sr && sr.width>0 && sr.height>0 && im.w && im.h) ? ` ${(sr.x||0)/im.w} ${(sr.y||0)/im.h} ${sr.width/im.w} ${sr.height/im.h}` : '';
         if (obj.halign==='center' || obj.valign==='center') {   // icone (tecla do teclado): tamanho natural centralizado no widget
           const l2=imgScale(obj), nw2=((sr&&sr.width>0)?sr.width:im.w)*l2, nh2=((sr&&sr.height>0)?sr.height:im.h)*l2, ox2=obj.halign==='center'?(ww-nw2)/2:0, oy2=obj.valign==='center'?(hh-nh2)/2:0;
-          lines.push(`W ${depth+1} ${ox2} ${oy2} ${nw2} ${nh2} 00000000 1 1`); lines.push(`I ${fileOf(im)} 0${uv2}`);
+          lines.push(`W ${depth+1} ${ox2} ${oy2} ${nw2} ${nh2} 00000000 1 1`); if(kPush && Math.abs(nw2-ww)<2 && Math.abs(nh2-hh)<2) lines.push(`K ${kPush}`); lines.push(`I ${fileOf(im)} 0${uv2}`);
         } else lines.push(`I ${fileOf(im)} 0${uv2}`); } }
       const tp = textParams(w); if (tp) { const t = getText(tp); if (t) lines.push(`T ${t.file} 0`); }
       let kids=w.children||[]; if (kids.some(k=>k&&k.drawOrder)) kids=kids.map((k,i)=>[k,i]).sort((a,b)=>(num(a[0]&&a[0].drawOrder,0)-num(b[0]&&b[0].drawOrder,0))||(a[1]-b[1])).map(x=>x[0]);   // drawOrder: maior = por cima
@@ -1509,7 +1635,20 @@ function dispatchKey(name, down, repeat, keepMouse){
   for (const f of ((nrdpReal.gibbon.__evl||{}).key||[]).slice()) { try { f(ev); } catch(e){ console.log('[key listener THROW]', e&&e.stack||e); } }
 }
 let __press = null; let __mouseLast = 0, __mouseVisible = false, __mouseButtons = 0;
+const validPointer = (x,y) => Number.isFinite(x)&&Number.isFinite(y)&&x>=0&&x<=1&&y>=0&&y<=1;
+function pointerTargets(nx,ny){
+  const sc=nrdpReal.gibbon.scene,k=sceneScale(),px=nx*(sc.width||1920),py=ny*(sc.height||1080),widgets=[];
+  for(const h of (globalThis.__hits||[]).slice().reverse()) if(px>=h.x&&px<=h.x+h.ww&&py>=h.y&&py<=h.y+h.hh) widgets.push({id:h.w.id,widget:h.w,x:(px-h.x)/k,y:(py-h.y)/k,ww:h.ww,hh:h.hh});
+  return widgets;
+}
 function dispatchMouse(kind, nx, ny, button, buttons){
+  if(!validPointer(nx,ny)||!['move','press','release','wheel','cancel'].includes(kind)||!Number.isInteger(button)||button<0||button>3||!Number.isInteger(buttons)||buttons<0||buttons>7)return;
+  if(kind==='cancel'){
+    const pressed=__press;__press=null;
+    if(pressed){const k=sceneScale(),sc=nrdpReal.gibbon.scene,ev={type:'mouse',time:Date.now(),data:{type:'mouseRelease',global:{x:nx*(sc.width||1920)/k,y:ny*(sc.height||1080)/k},button:0,buttons:0,widgets:[],visible:true}};
+      for(const listener of ((nrdpReal.gibbon.__evl||{}).mouse||[]).slice())try{listener(ev);}catch{}}
+    hideMouse();return;
+  }
   globalThis.__staticN = 0;
   if (kind === 'wheel') { wheelScroll(button, nx, ny); return; }
   const sc = nrdpReal.gibbon.scene, vw = sc.width || 1920, vh = sc.height || 1080, k = sceneScale();
@@ -1517,8 +1656,7 @@ function dispatchMouse(kind, nx, ny, button, buttons){
   if (kind === 'move' && now - __mouseLast < 20) return;
   __mouseLast = now;
   const px = nx * vw, py = ny * vh;
-  let widgets = []; const hits = globalThis.__hits || [];
-  for (let i = hits.length - 1; i >= 0; i--) { const h = hits[i]; if (px >= h.x && px <= h.x + h.ww && py >= h.y && py <= h.y + h.hh) widgets.push({ id: h.w.id, widget: h.w, x: (px - h.x) / k, y: (py - h.y) / k, ww: h.ww, hh: h.hh }); }
+  let widgets = pointerTargets(nx,ny); const hits = globalThis.__hits || [];
   if (!sandbox.__menuAllowed && px / k > 110) widgets = widgets.filter(x => !inMenuTree(x.widget));
   if (__E.MOUSELOG === '3' && kind === 'move' && now - (globalThis.__dbg3 || 0) > 700) { globalThis.__dbg3 = now; console.log('[mouse3]', widgets.slice(0, 16).map(x => { const h = hits.find(q => q.w === x.widget) || {}; return ((x.widget.__p || {}).name || '#' + x.widget.id) + '@' + Math.round((h.ww || 0) / k) + 'x' + Math.round((h.hh || 0) / k) + (x.widget.focusKey ? '[f]' : ''); }).join(' > ')); }
   { let hand = false; let n = 0;
@@ -1529,7 +1667,7 @@ function dispatchMouse(kind, nx, ny, button, buttons){
   const __over = widgets.some(x => menuName((x.widget.__p || {}).name));
   if (__E.MOUSELOG === '2' && __over && kind === 'move') console.log('[mouse] sobre-menu aberto=' + menuOpen(), 'foco=' + focusPath(), widgets.map(x => (x.widget.__p || {}).name).join(','));
   if (kind === 'move' && !sandbox.__menuAllowed && __over) return;
-  if (kind === 'press' && __over && !sandbox.__menuAllowed) { setMenuAllowed(true); const mv = { type:'mouse', time: now, data:{ type:'mouseMove', global:{ x: nx * 1280, y: ny * 720 }, button: 0, buttons: 0, widgets, visible: true } }; for (const f of ((nrdpReal.gibbon.__evl||{}).mouse||[]).slice()) { try { f(mv); } catch(e){} } }
+  if (kind === 'press' && __over && !sandbox.__menuAllowed) { setMenuAllowed(true); const mv = { type:'mouse', time: now, data:{ type:'mouseMove', global:{ x: px/k, y: py/k }, button: 0, buttons: 0, widgets, visible: true } }; for (const f of ((nrdpReal.gibbon.__evl||{}).mouse||[]).slice()) { try { f(mv); } catch(e){} } }
   if (kind === 'press') { __press = { x: nx, y: ny, scrub: widgets.some(x => /^scrubhead-(knub|hitbox)$/.test((x.widget.__p || {}).name || '')), clickable: widgets.slice(0, 8).some(x => x.widget.focusKey || ((x.widget.__ev || {}).click || []).length > 0 || x.widget.draggable) };
     if (__E.MOUSELOG) console.log('[mouse-clique]', 'interativo=' + __press.clickable, widgets.slice(0, 8).map(x => ((x.widget.__p || {}).name || '#' + x.id) + (x.widget.focusKey ? '[f]' : '') + (((x.widget.__ev || {}).click || []).length ? '[c]' : '')).join(' > ')); }
   if (kind === 'release' && __press) {
@@ -1537,7 +1675,7 @@ function dispatchMouse(kind, nx, ny, button, buttons){
     if (pr.scrub) { setTimeout(() => keyTap('enter'), 250); }
   }
   const type = kind === 'press' ? 'mousePress' : kind === 'release' ? 'mouseRelease' : 'mouseMove';
-  const ev = { type:'mouse', time: now, data:{ type, global:{ x: nx * vw, y: ny * vh }, button: button, buttons: buttons, widgets, visible: true } };
+  const ev = { type:'mouse', time: now, data:{ type, global:{ x: px/k, y: py/k }, button: button, buttons: buttons, widgets, visible: true } };
   __mouseVisible = true;
   if (__E.MOUSELOG && kind === 'press') console.log('[mouse-props]', widgets.slice(0, 6).map(x => ((x.widget.__p || {}).name || '#' + x.id) + '{ig=' + x.widget.ignorePointer + ',dr=' + x.widget.draggable + ',bl=' + x.widget.blockPointer + '}').join(' > '));
   if (__E.MOUSELOG) console.log('[mouse]', type, Math.round(nx*1280), Math.round(ny*720), 'widgets=' + widgets.length, widgets.slice(0,3).map(x => ((x.widget.__p||{}).name||'#'+x.id)).join(','));
@@ -1563,7 +1701,7 @@ function findHit(name){ const hits = globalThis.__hits || []; for (let i = hits.
 function clickHit(h){
   const k = sceneScale(), sc = nrdpReal.gibbon.scene, vw = sc.width || 1920, vh = sc.height || 1080;
   const cx = h.x + h.ww / 2, cy = h.y + h.hh / 2, widgets = [{ id: h.w.id, widget: h.w, x: h.ww / 2 / k, y: h.hh / 2 / k }];
-  const send = (type, buttons) => { const ev = { type:'mouse', time: Date.now(), data:{ type, global:{ x: cx / vw * 1280, y: cy / vh * 720 }, button: 0, buttons, widgets, visible: true } }; for (const f of ((nrdpReal.gibbon.__evl||{}).mouse||[]).slice()) { try { f(ev); } catch(e){ console.log('[mouse listener THROW]', e&&e.stack||e); } } };
+  const send = (type, buttons) => { const ev = { type:'mouse', time: Date.now(), data:{ type, global:{ x: cx/k, y: cy/k }, button: 0, buttons, widgets, visible: true } }; for (const f of ((nrdpReal.gibbon.__evl||{}).mouse||[]).slice()) { try { f(ev); } catch(e){ console.log('[mouse listener THROW]', e&&e.stack||e); } } };
   __mouseVisible = true; send('mousePress', 1); setTimeout(() => send('mouseRelease', 0), 40);
 }
 function keyTap(name){ dispatchKey(name, true, false, true); setTimeout(() => dispatchKey(name, false, false, true), 30); }
@@ -1585,7 +1723,9 @@ function rowStep(down, nx, ny){
   return !!r && !/^(NOFOCUSABLE|EXC)/.test(String(r));
 }
 function wheelScroll(dir, nx, ny){
-  if (dir > 1) return;
+  if (!Number.isInteger(dir)||dir<0||dir>3||!validPointer(nx,ny)) return false;
+  if (pointerTargets(nx,ny).some(x=>/^scrubhead-(knub|hitbox)$/.test((x.widget.__p||{}).name||'')) || /(?:player|playback|scrub|seek)/i.test(focusPath())) return false;
+  if(dir>1){keyTap(dir===2?'left':'right');return true;}
   const down = dir === 1;
   try { sandbox.__menuBlockUntil = Date.now() + 700; } catch {}
   const fd = findDir(dir), h = fd && fd.h, name = fd ? fd.name : PTR_DIR[dir][0];
@@ -1594,7 +1734,49 @@ function wheelScroll(dir, nx, ny){
   if (__E.MOUSELOG) console.log('[mouse] roda', ['cima','baixo','esquerda','direita'][dir], 'alvo=' + !!h, 'foco=' + JSON.stringify(apath), 'menuAberto=' + menuOpen(), 'overlay=' + JSON.stringify(((findHit('app-menu-overlay')||{}).w||{}).__p ? { op: findHit('app-menu-overlay').ww + 'x' + findHit('app-menu-overlay').hh } : null));
   if (inMenu) { restoreContentFocus(); return; }
   if (h && /^\/browse\//.test(apath)) { clickHit(h);  setTimeout(() => { if (/^\/AppMenu/.test(focusPath()) && !menuOpen()) { if (__E.MOUSELOG) console.log('[mouse] foco no menu fechado: voltando ao conteudo'); restoreContentFocus(); } }, 200); return; }
-  if (!__mouseVisible) { dispatchMouse('move', nx, ny, 0, 0); setTimeout(() => { const f2 = findDir(dir); if (f2 && /^\/browse\//.test(focusPath())) clickHit(f2.h); }, 150); }
+  hideMouse();keyTap(down?'down':'up');return true;
+}
+let __wheelX=0,__wheelY=0,__wheelLast=-Infinity,__touchGesture=null;
+function dispatchWheel(nx,ny,dx,dy){
+  if(!validPointer(nx,ny)||!Number.isFinite(dx)||!Number.isFinite(dy)||Math.abs(dx)>32||Math.abs(dy)>32)return;
+  __wheelX=Math.max(-3,Math.min(3,__wheelX+dx));__wheelY=Math.max(-3,Math.min(3,__wheelY+dy));
+  if(Date.now()-__wheelLast<90)return;
+  const horizontal=Math.abs(__wheelX)>Math.abs(__wheelY),delta=horizontal?__wheelX:__wheelY;
+  if(Math.abs(delta)<1)return;
+  __wheelX=0;__wheelY=0;__wheelLast=Date.now();wheelScroll(horizontal?(delta>0?3:2):(delta>0?0:1),nx,ny);
+}
+function dispatchTouch(kind,nx,ny){
+  if(!validPointer(nx,ny))return;
+  if(kind==='start'){
+    if(__touchGesture)return;
+    const targets=pointerTargets(nx,ny),drag=targets.some(x=>x.widget.draggable||/^scrubhead-(knub|hitbox)$/.test((x.widget.__p||{}).name||''));
+    __touchGesture={x:nx,y:ny,lastX:nx,lastY:ny,drag,moved:false,lastStep:-Infinity};
+    dispatchMouse('move',nx,ny,0,0);if(drag)dispatchMouse('press',nx,ny,0,1);return;
+  }
+  const touch=__touchGesture;if(!touch)return;
+  if(kind==='cancel'){__touchGesture=null;dispatchMouse('cancel',nx,ny,0,0);return;}
+  const dx=(nx-touch.x)*1280,dy=(ny-touch.y)*720;
+  if(Math.hypot(dx,dy)>12)touch.moved=true;
+  if(kind==='move'){
+    if(touch.drag){dispatchMouse('move',nx,ny,0,1);return;}
+    const sx=(nx-touch.lastX)*1280,sy=(ny-touch.lastY)*720;
+    if(Math.max(Math.abs(sx),Math.abs(sy))>=64&&Date.now()-touch.lastStep>=100){hideMouse();wheelScroll(Math.abs(sx)>Math.abs(sy)?(sx<0?3:2):(sy<0?1:0),nx,ny);touch.lastX=nx;touch.lastY=ny;touch.lastStep=Date.now();}return;
+  }
+  if(kind==='end'){
+    __touchGesture=null;
+    if(touch.drag)dispatchMouse('release',nx,ny,0,0);
+    else if(!touch.moved){dispatchMouse('press',touch.x,touch.y,0,1);dispatchMouse('release',nx,ny,0,0);}
+    else {hideMouse();if(touch.lastStep===-Infinity&&Math.max(Math.abs(dx),Math.abs(dy))>=64)wheelScroll(Math.abs(dx)>Math.abs(dy)?(dx<0?3:2):(dy<0?1:0),nx,ny);}
+  }
+}
+function dispatchPointerLine(line){
+  const mouse=/^MOUSE (move|press|release|wheel|cancel) (\S+) (\S+) (\d+) (\d+)$/.exec(line);
+  if(mouse){dispatchMouse(mouse[1],+mouse[2],+mouse[3],+mouse[4],+mouse[5]);return true;}
+  const wheel=/^WHEEL (\S+) (\S+) (\S+) (\S+)$/.exec(line);
+  if(wheel){dispatchWheel(+wheel[1],+wheel[2],+wheel[3],+wheel[4]);return true;}
+  const touch=/^TOUCH (start|move|end|cancel) (\S+) (\S+)$/.exec(line);
+  if(touch){dispatchTouch(touch[1],+touch[2],+touch[3]);return true;}
+  return false;
 }
 function hideMouse(){
   if (!__mouseVisible) return; __mouseVisible = false;
@@ -1635,7 +1817,7 @@ function startViewer(){
     viewerProc.on('exit', ()=>{ console.log('[viewer] janela fechada; encerrando runtime.'); process.exit(0); });
   }
   if (process.connected && typeof process.send === 'function' && viewerProc && viewerProc.pid > 1) process.send({ type:'netflix-tv-viewer', viewerPid:viewerProc.pid }, ()=>{});
-  { let ib=''; const rs = fs.createReadStream(KEYFIFO, { flags:'r' }); rs.on('error', ()=>{}); rs.on('data', d=>{ ib+=d; let i; while((i=ib.indexOf('\n'))>=0){ const l=ib.slice(0,i); ib=ib.slice(i+1); const m=/^KEY (\S+) (\d) (\d)/.exec(l); const mm=m?null:/^MOUSE (move|press|release|wheel) (\S+) (\S+) (\d+) (\d+)/.exec(l); if(m) dispatchKey(m[1], m[2]==='1', m[3]==='1'); else if(mm) dispatchMouse(mm[1], +mm[2], +mm[3], +mm[4], +mm[5]); else if(/^TXT \d+/.test(l)) dispatchText(+l.slice(4)); else if(l) console.log('[viewer]', l); } }); }
+  { let ib=''; const rs = fs.createReadStream(KEYFIFO, { flags:'r' }); rs.on('error', ()=>{}); rs.on('data', d=>{ ib+=d; let i; while((i=ib.indexOf('\n'))>=0){ const l=ib.slice(0,i); ib=ib.slice(i+1); const m=/^KEY (\S+) (\d) (\d)/.exec(l); if(m) dispatchKey(m[1], m[2]==='1', m[3]==='1'); else if(dispatchPointerLine(l)){} else if(/^TXT \d+/.test(l)) dispatchText(+l.slice(4)); else if(l) console.log('[viewer]', l); } }); }
   console.log('[viewer] janela aberta ->', SCENE_FILE);
   { let n=0, tot=0, last=Date.now(); let __tk=0; let __tk3=0; setInterval(()=>{ if (__vfOn && !(globalThis.__animN>0) && (__tk++ & 1)) return;
     if (!__vfOn && (globalThis.__staticN||0)>=10 && !(globalThis.__animN>0) && !__E.NOADAPTTICK && ((__tk3++%3)!==0)) return;   /* tela parada ha >=10 ticks: serializa a cada 3 (tecla/animacao/mudanca volta a 60Hz na hora) */   /* video tocando e nada animando: cena a 30fps (poupa a thread principal p/ o video) */ const t0=process.hrtime.bigint(); try{ writeSceneAtomic(); }catch(e){} if(__E.SERTIME){ tot+=Number(process.hrtime.bigint()-t0)/1e6; if(++n===120){ console.log('[sertime] media ms/tick', (tot/n).toFixed(2), 'tick/s', (n*1000/(Date.now()-last)).toFixed(1)); n=0; tot=0; last=Date.now(); } } }, Math.round(1000/(+__E.FPS||60))); } // serialize em ~60fps

@@ -1,5 +1,7 @@
 #include <stdio.h>
 #include "runtime_paths.h"
+#include "video_frame.h"
+#include "viewer_performance.h"
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,20 +71,34 @@ static const char* VS=
 "#version 300 es\n"
 "layout(location=0) in vec2 aPos;\n"
 "uniform vec4 uRect; uniform vec2 uView; uniform vec4 uUV;\n"
-"out vec2 vUV; out vec2 vPos;\nvoid main(){ vPos=aPos; vUV=uUV.xy+aPos*uUV.zw; vec2 p=uRect.xy+aPos*uRect.zw;\n"
+"out vec2 vUV; out vec2 vPos; out highp vec2 vWorld;\nvoid main(){ vPos=aPos; vUV=uUV.xy+aPos*uUV.zw; vec2 p=uRect.xy+aPos*uRect.zw; vWorld=p;\n"
 " vec2 ndc=vec2(p.x/uView.x*2.0-1.0, 1.0-p.y/uView.y*2.0);\n"
 " gl_Position=vec4(ndc,0.0,1.0); }\n";
+#define NTV_ROUND_CLIPS 16
+#define ROUND_CLIP_GLSL \
+"in highp vec2 vWorld; uniform int uRoundClipCount;\n" \
+"uniform vec4 uRoundClipRects[16]; uniform float uRoundClipRadii[16];\n" \
+"float roundClipCoverage(){ float coverage=1.0; for(int i=0;i<16;i++){ if(i>=uRoundClipCount) break;\n" \
+" vec4 rect=uRoundClipRects[i]; vec2 b=rect.zw*0.5; float r=min(uRoundClipRadii[i],min(b.x,b.y));\n" \
+" vec2 q=abs(vWorld-rect.xy-b)-b+r; float d=length(max(q,0.0))+min(max(q.x,q.y),0.0)-r;\n" \
+" coverage=min(coverage,clamp(0.5-d,0.0,1.0)); } return coverage; }\n"
 static const char* FS=
 "#version 300 es\n"
-"precision mediump float; uniform vec4 uColor; in vec2 vUV; in vec2 vPos; out vec4 o;\n"
-"void main(){ o=vec4(uColor.rgb*uColor.a, uColor.a); }\n";
+"precision highp float; uniform vec4 uColor; in vec2 vUV; in vec2 vPos; out vec4 o;\n"
+ROUND_CLIP_GLSL
+"void main(){ float alpha=uColor.a*roundClipCoverage(); o=vec4(uColor.rgb*alpha,alpha); }\n";
 
 static double g_now_ms=0; static int g_anim_seen=0;
 static double ease_in(int fam,double t){ switch(fam){ case 1: return 1.0-cos(t*M_PI/2); case 2: return t*t; case 3: return t*t*t; case 4: return t*t*t*t; case 5: return t*t*t*t*t; case 6: return t==0?0:pow(2,10*t-10); case 7: return 1.0-sqrt(1.0-t*t); case 8: { double c1=1.70158; return (c1+1)*t*t*t-c1*t*t; } default: return t; } }
 static double ease_apply(int mode,int fam,double t){ if(mode==0) return ease_in(fam,t); if(mode==1) return 1.0-ease_in(fam,1.0-t); return t<0.5? ease_in(fam,2*t)/2 : 1.0-ease_in(fam,2-2*t)/2; }
 static GLuint prog,vao,vbo,uRect,uView,uColor;
-static GLuint tprog,uTRect,uTView,uTAlpha,uTSamp,uTUV,uCUV,uTSize,uTRad,uTFade,uTQuad,uTClip,uTClipRad;
-typedef struct { char*path; GLuint tex; int w,h; time_t tried; int band; int bandb; } Tex;
+static GLuint tprog,uTRect,uTView,uTAlpha,uTSamp,uTUV,uCUV,uTSize,uTRad,uTFade,uTQuad,uTClip,uTClipRad,uTI420,uTU,uTV;
+typedef struct { GLint count, rects, radii; } RoundClipUniforms;
+static RoundClipUniforms color_clips, effect_clips, texture_clips;
+static float round_clip_rects[NTV_ROUND_CLIPS][4], round_clip_radii[NTV_ROUND_CLIPS];
+static int round_clip_count=0;
+static NtvViewerPerf viewer_perf;
+typedef struct { char*path; GLuint tex, utex, vtex; int w,h; time_t tried; int band; int bandb; unsigned format, sequence, drawn_sequence; } Tex;
 #define MAXTEX 2048
 static Tex texs[MAXTEX]; static int ntex=0;
 
@@ -158,34 +174,83 @@ static int black_rows(const unsigned char*px,int w,int h,int fromTop){
     for(;t<lim;t++){ const unsigned char*r=fromTop?px+(size_t)t*w*4:px+(size_t)(h-1-t)*w*4; int br=0; for(int x=0;x<w*4;x+=64){ if(r[x]+r[x+1]+r[x+2]>60){br=1;break;} } if(br) break; }
     return t>=lim?-1:t; }
 static Vid vids[4]; static int nvids=0;
+static void video_texture(GLuint *texture, int width, int height, unsigned format, const unsigned char *pixels, int reuse) {
+    if (!*texture) reuse=0;
+    if (!*texture) { glGenTextures(1, texture); glBindTexture(GL_TEXTURE_2D, *texture);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE); }
+    glBindTexture(GL_TEXTURE_2D, *texture); glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+    if(reuse) glTexSubImage2D(GL_TEXTURE_2D,0,0,0,width,height,
+                            format==NTV_VIDEO_I420?GL_RED:GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+    else glTexImage2D(GL_TEXTURE_2D,0,format==NTV_VIDEO_I420?GL_R8:GL_RGBA,width,height,0,
+                     format==NTV_VIDEO_I420?GL_RED:GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+}
+static int video_black_rows(const unsigned char *pixels, const NtvVideoFrame *frame, int from_top) {
+    if (frame->format == NTV_VIDEO_RGBA) return black_rows(pixels,frame->width,frame->height,from_top);
+    int limit=(int)frame->height*22/100, row=0;
+    const unsigned char *u=pixels+frame->y_size, *v=u+frame->chroma_size;
+    size_t cw=(frame->width+1)/2;
+    for (;row<limit;row++) {
+        size_t y=from_top?(size_t)row:frame->height-1-(size_t)row;
+        int bright=0;
+        for (size_t x=0;x<frame->width;x+=16) {
+            size_t ci=(y/2)*cw+x/2;
+            if (pixels[y*frame->width+x]>33 || abs((int)u[ci]-128)>12 || abs((int)v[ci]-128)>12) { bright=1; break; }
+        }
+        if (bright) break;
+    }
+    return row>=limit?-1:row;
+}
 static Tex* vid_get(const char*path){
     Vid*v=NULL; for(int i=0;i<nvids;i++) if(!strcmp(vids[i].path,path)) v=&vids[i];
-    if(!v){ if(nvids>=4) return NULL; v=&vids[nvids++]; snprintf(v->path,sizeof v->path,"%s",path); }
-    FILE*f=fopen(path,"rb"); if(!f){ v->seq=0; v->nb=0; v->pos=0; v->zero=0; v->bandmin=100000; v->t.band=0; v->t.bandb=0; v->tmin=v->bmin=100000; v->tpos=v->bpos=v->tz=v->bz=0; v->rn=0; v->ri=0; return NULL; } unsigned int hdr[3];
+    if(!v){ if(nvids>=4 || strlen(path)>=sizeof vids[0].path) return NULL; v=&vids[nvids++]; snprintf(v->path,sizeof v->path,"%s",path); }
+    NtvVideoFrame frame;
+    double read_start=ntv_viewer_now_ms();
+    FILE*f=ntv_video_open(path,&frame);
+    if(!f){ ntv_viewer_perf_read(&viewer_perf,ntv_viewer_now_ms()-read_start,0,0); if(access(path,F_OK)!=0){ v->seq=0; v->t.drawn_sequence=0; v->nb=0; v->pos=0; v->zero=0; v->bandmin=100000; v->t.band=0; v->t.bandb=0; v->tmin=v->bmin=100000; v->tpos=v->bpos=v->tz=v->bz=0; v->rn=0; v->ri=0; return NULL; } return v->t.tex?&v->t:NULL; }
     { char*dot=strstr(v->path,".rgba.last"); if(dot){ char base[400]; snprintf(base,sizeof base,"%s",v->path); base[dot-v->path+5]=0; for(int i=0;i<nvids;i++) if(!strcmp(vids[i].path,base)) { v->t.band=vids[i].keep; v->t.bandb=vids[i].keepb; } } }
-    if(fread(hdr,4,3,f)!=3){ fclose(f); return v->t.tex?&v->t:NULL; }
-    if(hdr[2]!=v->seq && hdr[0]>0 && hdr[1]>0 && hdr[0]<8192 && hdr[1]<8192){
-        size_t n=(size_t)hdr[0]*hdr[1]*4; unsigned char*px=malloc(n);
-        if(hdr[2]<v->seq){ v->nb=0; v->pos=0; v->zero=0; v->bandmin=100000; v->t.band=0; v->t.bandb=0; v->tmin=v->bmin=100000; v->tpos=v->bpos=v->tz=v->bz=0; v->rn=0; v->ri=0; }
-        if(px && fread(px,1,n,f)==n){
-            if(!strstr(v->path,".last")){ int tb=black_rows(px,hdr[0],hdr[1],1), bb=black_rows(px,hdr[0],hdr[1],0);
+    size_t header_bytes=frame.header_size+frame.payload_size<24?frame.header_size+frame.payload_size:24;
+    if(frame.sequence!=v->seq || frame.format!=v->t.format || frame.width!=(unsigned)v->t.w || frame.height!=(unsigned)v->t.h){
+        unsigned char*px=malloc(frame.payload_size);
+        size_t bytes_read=px?fread(px,1,frame.payload_size,f):0;
+        int complete=px && bytes_read==frame.payload_size && fgetc(f)==EOF && !ferror(f);
+        ntv_viewer_perf_read(&viewer_perf,ntv_viewer_now_ms()-read_start,bytes_read+header_bytes,complete);
+        if(complete){
+            GLint max_texture=0; glGetIntegerv(GL_MAX_TEXTURE_SIZE,&max_texture);
+            if(frame.width>(unsigned)max_texture || frame.height>(unsigned)max_texture){ free(px); fclose(f); return v->t.tex?&v->t:NULL; }
+            if(frame.sequence<v->seq){ v->nb=0; v->pos=0; v->zero=0; v->bandmin=100000; v->t.band=0; v->t.bandb=0; v->tmin=v->bmin=100000; v->tpos=v->bpos=v->tz=v->bz=0; v->rn=0; v->ri=0; }
+            if(!strstr(v->path,".last")){ int tb=video_black_rows(px,&frame,1), bb=video_black_rows(px,&frame,0);
               if(tb<0) tb=0; if(bb<0) bb=0;
               v->rt[v->ri]=tb; v->rb[v->ri]=bb; v->ri=(v->ri+1)%48; if(v->rn<48) v->rn++; if(v->nb<1000000) v->nb++;
               { int ct=0,zt=0,mt=0,cb=0,zb=0,mb=0; for(int q=0;q<v->rn;q++){ int a1=v->rt[q], b1=v->rb[q]; if(a1>=3){ ct++; if(!mt||a1<mt) mt=a1; } else zt++; if(b1>=3){ cb++; if(!mb||b1<mb) mb=b1; } else zb++; }
-
-                v->t.band=(v->rn>=8 && ct>4*zt)?mt:0; v->t.bandb=(v->rn>=8 && cb>4*zb)?mb:0; if(getenv("VIEWDBG")){ static int dd=0; if((dd++%40)==0) fprintf(stderr,"[bands] rn=%d top: bar=%d sem=%d min=%d | base: bar=%d sem=%d min=%d -> band=%d bandb=%d\n",v->rn,ct,zt,mt,cb,zb,mb,v->t.band,v->t.bandb); } }
+                v->t.band=(v->rn>=8 && ct>4*zt)?mt:0; v->t.bandb=(v->rn>=8 && cb>4*zb)?mb:0; }
               if(v->t.band>0||v->t.bandb>0){ v->keep=v->t.band; v->keepb=v->t.bandb; } }
-            if(!v->t.tex){ glGenTextures(1,&v->t.tex); glBindTexture(GL_TEXTURE_2D,v->t.tex); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE); }
-            glBindTexture(GL_TEXTURE_2D,v->t.tex); glPixelStorei(GL_UNPACK_ALIGNMENT,1); glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,hdr[0],hdr[1],0,GL_RGBA,GL_UNSIGNED_BYTE,px);
-            v->t.w=hdr[0]; v->t.h=hdr[1]; v->seq=hdr[2]; }
-        free(px); }
-    fclose(f); return v->t.tex?&v->t:NULL; }
+            glActiveTexture(GL_TEXTURE0);
+            int reuse=v->t.format==frame.format && v->t.w==(int)frame.width && v->t.h==(int)frame.height;
+            double upload_start=ntv_viewer_now_ms();
+            video_texture(&v->t.tex,frame.width,frame.height,frame.format,px,reuse);
+            if(frame.format==NTV_VIDEO_I420){
+                video_texture(&v->t.utex,(frame.width+1)/2,(frame.height+1)/2,frame.format,px+frame.y_size,reuse);
+                video_texture(&v->t.vtex,(frame.width+1)/2,(frame.height+1)/2,frame.format,px+frame.y_size+frame.chroma_size,reuse);
+            }
+            double upload_finished=ntv_viewer_now_ms();
+            ntv_viewer_perf_upload(&viewer_perf,upload_finished-upload_start,upload_finished,
+                                  frame.format==NTV_VIDEO_I420?3:1,v->seq,frame.sequence);
+            v->t.w=frame.width; v->t.h=frame.height; v->t.format=frame.format; v->seq=frame.sequence; v->t.sequence=frame.sequence;
+        }
+        free(px);
+    } else ntv_viewer_perf_read(&viewer_perf,ntv_viewer_now_ms()-read_start,header_bytes,0);
+    fclose(f); return v->t.tex?&v->t:NULL;
+}
 static GLuint uRSh;
 static GLuint rprog,uRRect,uRView,uRUV,uRSize,uRRad,uRSW,uRSC,uRFill,uRGrad,uRGOn,uRN,uRPos,uRCol,uRAlpha;
 static const char* RFS=
 "#version 300 es\n"
 "precision highp float; in vec2 vUV; in vec2 vPos; out vec4 o;\n"
 "uniform vec2 uSize; uniform vec2 uSh; uniform float uRad,uSW,uAlpha; uniform vec4 uSC,uFill,uGrad; uniform int uGOn,uN; uniform float uPos[4]; uniform vec4 uCol[4];\n"
+ROUND_CLIP_GLSL
 "void main(){ vec2 p=(vUV-0.5)*uSize; vec2 b=uSize*0.5; float r=min(uRad,min(b.x,b.y));\n"
 " vec2 q=abs(p)-b+r; float d=length(max(q,0.0))+min(max(q.x,q.y),0.0)-r;\n"
 " float cov=clamp(0.5-d,0.0,1.0);\n"
@@ -196,28 +261,45 @@ static const char* RFS=
 " vec4 c=vec4(f.rgb*f.a,f.a);\n"
 " if(uSW>0.0){ float ring=clamp(0.5-(abs(d+uSW*0.5)-uSW*0.5),0.0,1.0); vec4 sc=vec4(uSC.rgb*uSC.a,uSC.a); c=c*(1.0-ring)+sc*ring;\n"
 "   if(uSh.y>0.0){ float din=-d-uSW; if(din>0.0){ float s=uSh.y*pow(1.0-smoothstep(0.0,uSh.x,din),1.5); c+=vec4(0.0,0.0,0.0,s)*(1.0-c.a); } } }\n"
-" o=c*cov*uAlpha; }\n";
+" o=c*min(cov,roundClipCoverage())*uAlpha; }\n";
 static const char* TFS=
 "#version 300 es\n"
-"precision highp float; uniform sampler2D uTex; uniform float uAlpha; uniform vec2 uSize; uniform float uRad,uFade,uClipRad; uniform vec4 uQuad,uClip; in vec2 vUV; in vec2 vPos; out vec4 o;\n"
-"void main(){ vec4 c=texture(uTex,vUV); float a=c.a*uAlpha;\n"
+"precision highp float; uniform sampler2D uTex,uTexU,uTexV; uniform int uI420; uniform float uAlpha; uniform vec2 uSize; uniform float uRad,uFade,uClipRad; uniform vec4 uQuad,uClip; in vec2 vUV; in vec2 vPos; out vec4 o;\n"
+ROUND_CLIP_GLSL
+"void main(){ vec4 c; if(uI420==1){ float y=(texture(uTex,vUV).r*255.0-16.0)/219.0; float u=(texture(uTexU,vUV).r*255.0-128.0)/224.0; float v=(texture(uTexV,vUV).r*255.0-128.0)/224.0; c=vec4(clamp(vec3(y+1.402*v,y-0.344136*u-0.714136*v,y+1.772*u),0.0,1.0),1.0); } else c=texture(uTex,vUV); float a=c.a*uAlpha; float mask=roundClipCoverage();\n"
 " if(uFade>0.0){ float f=clamp((1.0-vPos.y)/uFade,0.0,1.0); a*=f*f*(3.0-2.0*f); }\n"
-" if(uRad>0.0){ vec2 p=(vPos-0.5)*uSize; vec2 b=uSize*0.5; float r=min(uRad,min(b.x,b.y)); vec2 q=abs(p)-b+r; float d=length(max(q,0.0))+min(max(q.x,q.y),0.0)-r; a*=clamp(0.5-d,0.0,1.0); }\n"
-" if(uClipRad>0.0){ vec2 pp=uQuad.xy+vPos*uQuad.zw; vec2 b=uClip.zw*0.5; float r=min(uClipRad,min(b.x,b.y)); vec2 q=abs(pp-(uClip.xy+b))-b+r; float d=length(max(q,0.0))+min(max(q.x,q.y),0.0)-r; a*=clamp(0.5-d,0.0,1.0); }\n"
-" o=vec4(c.rgb*a,a); }\n";
+" if(uRad>0.0){ vec2 p=(vPos-0.5)*uSize; vec2 b=uSize*0.5; float r=min(uRad,min(b.x,b.y)); vec2 q=abs(p)-b+r; float d=length(max(q,0.0))+min(max(q.x,q.y),0.0)-r; mask=min(mask,clamp(0.5-d,0.0,1.0)); }\n"
+" if(uClipRad>0.0){ vec2 pp=uQuad.xy+vPos*uQuad.zw; vec2 b=uClip.zw*0.5; float r=min(uClipRad,min(b.x,b.y)); vec2 q=abs(pp-(uClip.xy+b))-b+r; float d=length(max(q,0.0))+min(max(q.x,q.y),0.0)-r; mask=min(mask,clamp(0.5-d,0.0,1.0)); }\n"
+" o=vec4(c.rgb*a*mask,a*mask); }\n";
+
+static RoundClipUniforms clip_uniforms(GLuint program){
+    RoundClipUniforms uniforms={glGetUniformLocation(program,"uRoundClipCount"),
+        glGetUniformLocation(program,"uRoundClipRects"),glGetUniformLocation(program,"uRoundClipRadii")};
+    return uniforms;
+}
+static void use_program(GLuint program){
+    glUseProgram(program);
+    const RoundClipUniforms *uniforms=program==prog?&color_clips:program==tprog?&texture_clips:&effect_clips;
+    glUniform1i(uniforms->count,round_clip_count);
+    if(round_clip_count){
+        glUniform4fv(uniforms->rects,round_clip_count,&round_clip_rects[0][0]);
+        glUniform1fv(uniforms->radii,round_clip_count,round_clip_radii);
+    }
+}
 
 static GLuint compile(GLenum t,const char*s){ GLuint sh=glCreateShader(t); glShaderSource(sh,1,&s,0); glCompileShader(sh);
     GLint ok; glGetShaderiv(sh,GL_COMPILE_STATUS,&ok); if(!ok){char l[1024]; glGetShaderInfoLog(sh,1024,0,l); fprintf(stderr,"shader: %s\n",l);} return sh; }
 static void gl_init(void){ GLuint vs=compile(GL_VERTEX_SHADER,VS),fs=compile(GL_FRAGMENT_SHADER,FS);
     prog=glCreateProgram(); glAttachShader(prog,vs); glAttachShader(prog,fs); glLinkProgram(prog);
     { GLuint tf=compile(GL_FRAGMENT_SHADER,TFS); tprog=glCreateProgram(); glAttachShader(tprog,vs); glAttachShader(tprog,tf); glLinkProgram(tprog);
-      uTRect=glGetUniformLocation(tprog,"uRect"); uTView=glGetUniformLocation(tprog,"uView"); uTAlpha=glGetUniformLocation(tprog,"uAlpha"); uTSamp=glGetUniformLocation(tprog,"uTex"); uTUV=glGetUniformLocation(tprog,"uUV"); uTSize=glGetUniformLocation(tprog,"uSize"); uTRad=glGetUniformLocation(tprog,"uRad"); uTFade=glGetUniformLocation(tprog,"uFade"); uTQuad=glGetUniformLocation(tprog,"uQuad"); uTClip=glGetUniformLocation(tprog,"uClip"); uTClipRad=glGetUniformLocation(tprog,"uClipRad"); if(getenv("VIEWDBG")) fprintf(stderr,"[vdbg] uniform locs rect=%d view=%d alpha=%d samp=%d uv=%d size=%d rad=%d fade=%d\n",(int)uTRect,(int)uTView,(int)uTAlpha,(int)uTSamp,(int)uTUV,(int)uTSize,(int)uTRad,(int)uTFade); }
+      uTI420=glGetUniformLocation(tprog,"uI420"); uTU=glGetUniformLocation(tprog,"uTexU"); uTV=glGetUniformLocation(tprog,"uTexV"); uTRect=glGetUniformLocation(tprog,"uRect"); uTView=glGetUniformLocation(tprog,"uView"); uTAlpha=glGetUniformLocation(tprog,"uAlpha"); uTSamp=glGetUniformLocation(tprog,"uTex"); uTUV=glGetUniformLocation(tprog,"uUV"); uTSize=glGetUniformLocation(tprog,"uSize"); uTRad=glGetUniformLocation(tprog,"uRad"); uTFade=glGetUniformLocation(tprog,"uFade"); uTQuad=glGetUniformLocation(tprog,"uQuad"); uTClip=glGetUniformLocation(tprog,"uClip"); uTClipRad=glGetUniformLocation(tprog,"uClipRad"); if(getenv("VIEWDBG")) fprintf(stderr,"[vdbg] uniform locs rect=%d view=%d alpha=%d samp=%d uv=%d size=%d rad=%d fade=%d\n",(int)uTRect,(int)uTView,(int)uTAlpha,(int)uTSamp,(int)uTUV,(int)uTSize,(int)uTRad,(int)uTFade); }
     { GLuint rf=compile(GL_FRAGMENT_SHADER,RFS); rprog=glCreateProgram(); glAttachShader(rprog,vs); glAttachShader(rprog,rf); glLinkProgram(rprog);
       uRRect=glGetUniformLocation(rprog,"uRect"); uRView=glGetUniformLocation(rprog,"uView"); uRUV=glGetUniformLocation(rprog,"uUV"); uRSize=glGetUniformLocation(rprog,"uSize");
       uRSh=glGetUniformLocation(rprog,"uSh"); uRRad=glGetUniformLocation(rprog,"uRad"); uRSW=glGetUniformLocation(rprog,"uSW"); uRSC=glGetUniformLocation(rprog,"uSC"); uRFill=glGetUniformLocation(rprog,"uFill");
       uRGrad=glGetUniformLocation(rprog,"uGrad"); uRGOn=glGetUniformLocation(rprog,"uGOn"); uRN=glGetUniformLocation(rprog,"uN"); uRPos=glGetUniformLocation(rprog,"uPos"); uRCol=glGetUniformLocation(rprog,"uCol"); uRAlpha=glGetUniformLocation(rprog,"uAlpha"); }
     uCUV=glGetUniformLocation(prog,"uUV");
     uRect=glGetUniformLocation(prog,"uRect"); uView=glGetUniformLocation(prog,"uView"); uColor=glGetUniformLocation(prog,"uColor");
+    color_clips=clip_uniforms(prog); effect_clips=clip_uniforms(rprog); texture_clips=clip_uniforms(tprog);
     float quad[]={0,0,1,0,0,1,1,1}; glGenVertexArrays(1,&vao); glBindVertexArray(vao);
     glGenBuffers(1,&vbo); glBindBuffer(GL_ARRAY_BUFFER,vbo); glBufferData(GL_ARRAY_BUFFER,sizeof quad,quad,GL_STATIC_DRAW);
     glEnableVertexAttribArray(0); glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,0);
@@ -236,29 +318,48 @@ static void draw(Widget*wd,float ox,float oy,float ps,float po,int vw,int vh){
       if(snap && g_dw>0 && g_dh>0 && vw>0 && vh>0){ float sxx=(float)g_dw/vw, syy=(float)g_dh/vh, x1=px+w, y1=py+h;
         if(wd->hasfx && wd->fxsw>0.f){ float a0=ceilf(px*sxx), b0=ceilf(py*syy), a1=floorf(x1*sxx), b1=floorf(y1*syy); if(a1>a0 && b1>b0){ px=a0/sxx; py=b0/syy; w=(a1-a0)/sxx; h=(b1-b0)/syy; } }
         else { px=roundf(px*sxx)/sxx; py=roundf(py*syy)/syy; w=roundf(x1*sxx)/sxx-px; h=roundf(y1*syy)/syy-py; } } }
+    int round_pushed=0;
+    if(wd->clip && wd->cr>0 && w>0 && h>0){
+        /* Explicit C + K clips this widget and its descendants. On excessive
+         * nesting, skip the clipped subtree instead of drawing outside it. */
+        if(round_clip_count>=NTV_ROUND_CLIPS) return;
+        float *rect=round_clip_rects[round_clip_count]; rect[0]=px; rect[1]=py; rect[2]=w; rect[3]=h;
+        round_clip_radii[round_clip_count]=fminf(wd->cr*sc,fminf(w,h)*0.5f);
+        round_clip_count++; round_pushed=1;
+    }
     unsigned int c=wd->color; float r=((c>>24)&255)/255.f,g=((c>>16)&255)/255.f,b=((c>>8)&255)/255.f,a=(c&255)/255.f; a*=op;
-    if(wd->hasfx && op>0.001f){ float ins=wd->fxins*sc, fpy=py+ins, fh=h-2*ins, frad=wd->fxr*sc; if(ins>0 && frad>fh*0.5f) frad=fh*0.5f; glUseProgram(rprog); glBindVertexArray(vao); glUniform4f(uRRect,px,fpy,w,fh); glUniform4f(uRUV,0,0,1,1); glUniform2f(uRView,vw,vh); glUniform2f(uRSize,w,fh);
+    if(wd->hasfx && op>0.001f){ float ins=wd->fxins*sc, fpy=py+ins, fh=h-2*ins, frad=wd->fxr*sc; if(ins>0 && frad>fh*0.5f) frad=fh*0.5f; use_program(rprog); glBindVertexArray(vao); glUniform4f(uRRect,px,fpy,w,fh); glUniform4f(uRUV,0,0,1,1); glUniform2f(uRView,vw,vh); glUniform2f(uRSize,w,fh);
         glUniform1f(uRRad,frad); glUniform2f(uRSh,wd->shblur*sc,wd->shalpha); glUniform1f(uRSW,wd->fxsw*sc); glUniform4fv(uRSC,1,wd->fxstroke); glUniform4fv(uRFill,1,wd->fxfill); glUniform1i(uRGOn,wd->fxn>0?wd->fxgrad:0); glUniform4fv(uRGrad,1,wd->fxg);
         glUniform1i(uRN,wd->fxn>0?wd->fxn:1); glUniform1fv(uRPos,4,wd->fxpos); glUniform4fv(uRCol,4,&wd->fxcol[0][0]); glUniform1f(uRAlpha,op); glDrawArrays(GL_TRIANGLE_STRIP,0,4); }
-    else if(a>0.001f && wd->cr>0){ glUseProgram(rprog); glBindVertexArray(vao); glUniform4f(uRRect,px,py,w,h); glUniform4f(uRUV,0,0,1,1); glUniform2f(uRView,vw,vh); glUniform2f(uRSize,w,h);
+    else if(a>0.001f && wd->cr>0){ use_program(rprog); glBindVertexArray(vao); glUniform4f(uRRect,px,py,w,h); glUniform4f(uRUV,0,0,1,1); glUniform2f(uRView,vw,vh); glUniform2f(uRSize,w,h);
         glUniform1f(uRRad,wd->cr*sc); glUniform2f(uRSh,0,0); glUniform1f(uRSW,0); float z4[4]={0,0,0,0}; float f4[4]={r,g,b,a/(op>0?op:1)}; glUniform4fv(uRSC,1,z4); glUniform4fv(uRFill,1,f4); glUniform1i(uRGOn,0); glUniform4fv(uRGrad,1,z4); glUniform1i(uRN,1); glUniform1f(uRAlpha,op); glDrawArrays(GL_TRIANGLE_STRIP,0,4); }
-    else if(a>0.001f){ glUseProgram(prog); glBindVertexArray(vao); glUniform4f(uRect,px,py,w,h); glUniform4f(uCUV,0,0,1,1); glUniform2f(uView,vw,vh); glUniform4f(uColor,r,g,b,a); glDrawArrays(GL_TRIANGLE_STRIP,0,4); }
+    else if(a>0.001f){ use_program(prog); glBindVertexArray(vao); glUniform4f(uRect,px,py,w,h); glUniform4f(uCUV,0,0,1,1); glUniform2f(uView,vw,vh); glUniform4f(uColor,r,g,b,a); glDrawArrays(GL_TRIANGLE_STRIP,0,4); }
     for(int i=0;i<wd->nitems;i++){ Tex*t=wd->kinds[i]=='M'?vid_get(wd->items[i]):tex_get(wd->items[i]); if(!t) continue; if(wd->kinds[i]=='M' && wd->ia[i]>0.01f) g_vidnow=1;
-        glUseProgram(tprog); glUniform1f(uTClipRad,0.f); glBindVertexArray(vao); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,t->tex); glUniform1i(uTSamp,0);
+        use_program(tprog); glUniform1i(uTI420,0); glUniform1f(uTClipRad,0.f); glBindVertexArray(vao); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,t->tex); glUniform1i(uTSamp,0);
+        if(wd->kinds[i]=='M' && t->format==NTV_VIDEO_I420){ glUniform1i(uTI420,1);
+            glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,t->utex); glUniform1i(uTU,1);
+            glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D,t->vtex); glUniform1i(uTV,2); glActiveTexture(GL_TEXTURE0); }
+
         float iw=wd->kinds[i]=='T'?t->w:w, ih=wd->kinds[i]=='T'?t->h:h; if(wd->kinds[i]=='T'){ iw*=sc; ih*=sc; }
         int vflag2=(wd->kinds[i]=='M'&&wd->uv[i][0]<-1.5f);     int nocrop=(wd->kinds[i]=='M'&&wd->uv[i][0]<0.f&&!vflag2);     float bf=(wd->kinds[i]=='M'&&!nocrop&&t->h>0)?(float)t->band/t->h:0.f, bbf=(wd->kinds[i]=='M'&&!nocrop&&t->h>0)?(float)t->bandb/t->h:0.f; int hasb=(bf>0.f||bbf>0.f); int vscis=0; float rx=px, ry=py; if(wd->kinds[i]=='M'&&!nocrop&&t->w>0&&t->h>0){   float cw=(float)t->w, ch=(float)t->h*(1.f-bf-bbf); int fullw=(w>=0.9f*vw); float RX=fullw?0.f:px, RY=fullw?0.f:py, RW=fullw?(float)vw:w, RH=fullw?(float)vh:h; int fitw=fullw&&!vflag2; float s=fitw?(RW/cw):fmaxf(RW/cw,RH/ch); iw=cw*s; ih=ch*s; rx=RX+(RW-iw)*0.5f; ry=fitw?RY:(RY+(RH-ih)*0.5f);
 
-          if(!fullw && g_dh>0){ float sx=(float)g_dw/vw, sy=(float)g_dh/vh; glEnable(GL_SCISSOR_TEST); glScissor((int)(px*sx),(int)(g_dh-(py+h)*sy),(int)(w*sx),(int)(h*sy)); vscis=1; } } glUniform4f(uTRect,rx,ry,iw,ih); if(wd->kinds[i]=='M') glUniform4f(uTUV,0.f,bf,1.f,1.f-bf-bbf);     else if(nocrop) glUniform4f(uTUV,0.f,0.f,1.f,1.f); else glUniform4f(uTUV,wd->uv[i][0],wd->uv[i][1],wd->uv[i][2],wd->uv[i][3]); glUniform2f(uTView,vw,vh); glUniform1f(uTAlpha,op*(wd->kinds[i]=='M'?wd->ia[i]:1.f)); glUniform2f(uTSize,iw,ih); glUniform1f(uTRad,wd->kinds[i]=='T'?0.f:wd->cr*sc); glUniform4f(uTQuad,rx,ry,iw,ih); glUniform4f(uTClip,px,py,w,h); glUniform1f(uTClipRad,(wd->kinds[i]=='M'&&wd->cr>0.f)?wd->cr*sc:0.f);     { float ff=0.f; if(wd->kinds[i]=='M'&&!nocrop&&ih>0.f){ int covers=(rx<=1.f && ry<=1.f && rx+iw>=(float)vw-1.f && ry+ih>=(float)vh-1.f); ff=(vscis||vflag2||covers)?0.f:(hasb?1.0f:0.6f);                 } if(wd->kinds[i]=='M'&&getenv("VIEWFADE")) ff=(float)atof(getenv("VIEWFADE")); glUniform1f(uTFade,ff); if(getenv("VIEWDBG")&&wd->kinds[i]=='M'){ static int dn=0; if((dn++%30)==0) fprintf(stderr,"[vdbg] %s py=%.1f ih=%.1f h=%.1f vh=%d band=%d bandb=%d nocrop=%d ff=%.3f op=%.2f\n",wd->items[i],(double)py,(double)ih,(double)h,vh,t->band,t->bandb,nocrop,(double)ff,(double)op); } } glDrawArrays(GL_TRIANGLE_STRIP,0,4); glUniform1f(uTFade,0.f); if(vscis) glDisable(GL_SCISSOR_TEST); }
+          if(!fullw && g_dh>0){ float sx=(float)g_dw/vw, sy=(float)g_dh/vh; glEnable(GL_SCISSOR_TEST); glScissor((int)(px*sx),(int)(g_dh-(py+h)*sy),(int)(w*sx),(int)(h*sy)); vscis=1; } } glUniform4f(uTRect,rx,ry,iw,ih); if(wd->kinds[i]=='M') glUniform4f(uTUV,0.f,bf,1.f,1.f-bf-bbf);     else if(nocrop) glUniform4f(uTUV,0.f,0.f,1.f,1.f); else glUniform4f(uTUV,wd->uv[i][0],wd->uv[i][1],wd->uv[i][2],wd->uv[i][3]); glUniform2f(uTView,vw,vh); glUniform1f(uTAlpha,op*(wd->kinds[i]=='M'?wd->ia[i]:1.f)); glUniform2f(uTSize,iw,ih); glUniform1f(uTRad,wd->kinds[i]=='T'?0.f:wd->cr*sc); glUniform4f(uTQuad,rx,ry,iw,ih); glUniform4f(uTClip,px,py,w,h); glUniform1f(uTClipRad,(wd->kinds[i]=='M'&&wd->cr>0.f)?wd->cr*sc:0.f);     { float ff=0.f; if(wd->kinds[i]=='M'&&!nocrop&&ih>0.f){ int covers=(rx<=1.f && ry<=1.f && rx+iw>=(float)vw-1.f && ry+ih>=(float)vh-1.f); ff=(vscis||vflag2||covers)?0.f:(hasb?1.0f:0.6f);                 } if(wd->kinds[i]=='M'&&getenv("VIEWFADE")) ff=(float)atof(getenv("VIEWFADE")); glUniform1f(uTFade,ff); if(getenv("VIEWDBG")&&wd->kinds[i]=='M'){ static int dn=0; if((dn++%30)==0) fprintf(stderr,"[vdbg] %s py=%.1f ih=%.1f h=%.1f vh=%d band=%d bandb=%d nocrop=%d ff=%.3f op=%.2f\n",wd->items[i],(double)py,(double)ih,(double)h,vh,t->band,t->bandb,nocrop,(double)ff,(double)op); } } double video_draw_start=wd->kinds[i]=='M'?ntv_viewer_now_ms():0; glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        if(wd->kinds[i]=='M'){ double finished=ntv_viewer_now_ms(); int is_new=t->sequence!=t->drawn_sequence && op*wd->ia[i]>0.01f;
+            ntv_viewer_perf_draw(&viewer_perf,finished-video_draw_start,finished,is_new); if(is_new) t->drawn_sequence=t->sequence; }
+        glUniform1f(uTFade,0.f); if(vscis) glDisable(GL_SCISSOR_TEST); }
     int clipped=0, pc_on=0, pc[4]={0,0,0,0};
     if(wd->clip && g_dh>0){ float sx=(float)g_dw/vw, sy=(float)g_dh/vh; int X=(int)(px*sx), Y=(int)(g_dh-(py+h)*sy), W_=(int)(w*sx), H_=(int)(h*sy);
         pc_on=g_sc_on; memcpy(pc,g_sc,sizeof pc);
         if(g_sc_on){ int x2=X+W_, y2=Y+H_, px2=g_sc[0]+g_sc[2], py2=g_sc[1]+g_sc[3]; if(g_sc[0]>X) X=g_sc[0]; if(g_sc[1]>Y) Y=g_sc[1]; if(px2<x2) x2=px2; if(py2<y2) y2=py2; W_=x2-X; H_=y2-Y; if(W_<0) W_=0; if(H_<0) H_=0; }
         g_sc[0]=X; g_sc[1]=Y; g_sc[2]=W_; g_sc[3]=H_; g_sc_on=1; clipped=1; glEnable(GL_SCISSOR_TEST); glScissor(X,Y,W_,H_); }
     for(int i=0;i<wd->nchildren;i++) draw(wd->children[i], ox+wx, oy+wy, sc, op, vw, vh);
+    if(round_pushed) round_clip_count--;
     if(clipped){ if(pc_on){ g_sc_on=1; memcpy(g_sc,pc,sizeof pc); glScissor(pc[0],pc[1],pc[2],pc[3]); } else { g_sc_on=0; glDisable(GL_SCISSOR_TEST); } }
 }
 
 static Uint32 g_mouse_t=0; static int g_mouse_shown=1;
+#include "pointer_input.h"
+static NtvPointerInput g_pointer_input;
 static SDL_GameController* g_pads[8]; static int g_npads=0;
 static const char* g_held=NULL; static Uint32 g_held_t=0, g_held_next=0; static int g_axis_dir[2]={0,0};
 static void pad_emit(const char*nm,int down,int rep){ printf("KEY %s %d %d\n",nm,down,rep); fflush(stdout); }
@@ -306,20 +407,21 @@ static void splash_draw(int vw,int vh,double t){
     spf_load(idx); if(t<sp_introT){ spf_load(idx+1); spf_load(idx+2); spf_drop(idx-4); } if(sp_readyT<0){ static int pre=NHOLD+1; if(pre<NHOLD+30 && spf_load(pre)) pre++; } else spf_load(idx+1);
     if(sp_readyT>=0){ spf_drop(idx-3); }
     glEnable(GL_BLEND);
-    glUseProgram(prog); glBindVertexArray(vao); glUniform4f(uRect,0,0,vw,vh); glUniform4f(uCUV,0,0,1,1); glUniform2f(uView,vw,vh); glUniform4f(uColor,0,0,0,alpha); glDrawArrays(GL_TRIANGLE_STRIP,0,4);
-    if(spf_loaded[idx]){ float sx=vw/1920.f, sy=vh/1080.f; glUseProgram(tprog); glUniform1f(uTClipRad,0.f); glBindVertexArray(vao); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,spf_tex[idx]); glUniform1i(uTSamp,0);
+    use_program(prog); glBindVertexArray(vao); glUniform4f(uRect,0,0,vw,vh); glUniform4f(uCUV,0,0,1,1); glUniform2f(uView,vw,vh); glUniform4f(uColor,0,0,0,alpha); glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    if(spf_loaded[idx]){ float sx=vw/1920.f, sy=vh/1080.f; use_program(tprog); glUniform1i(uTI420,0); glUniform1f(uTClipRad,0.f); glBindVertexArray(vao); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,spf_tex[idx]); glUniform1i(uTSamp,0);
         glUniform4f(uTRect,wm_b[idx][0]*sx,wm_b[idx][1]*sy,wm_b[idx][2]*sx,wm_b[idx][3]*sy); glUniform4f(uTUV,0,0,1,1); glUniform2f(uTView,vw,vh); glUniform1f(uTAlpha,(float)alpha); glUniform2f(uTSize,wm_b[idx][2]*sx,wm_b[idx][3]*sy); glUniform1f(uTRad,0); glDrawArrays(GL_TRIANGLE_STRIP,0,4); }
 
     { static int spn_n=-1; static int spn_b[64][4]; char sp3[700];
       if(spn_n<0){ spn_n=0; snprintf(sp3,sizeof sp3,"%s/spin/frames.txt",sp_dir); FILE*ff=fopen(sp3,"r"); if(ff){ char ln[128]; while(fgets(ln,sizeof ln,ff)){ int a_,b_,c_,d_; if(ln[0]=='F' && sscanf(ln+1,"%d %d %d %d",&a_,&b_,&c_,&d_)==4 && spn_n<64){ spn_b[spn_n][0]=a_; spn_b[spn_n][1]=b_; spn_b[spn_n][2]=c_; spn_b[spn_n][3]=d_; spn_n++; } } fclose(ff); } }
       double hold=t-sp_introT;
       if(sp_readyT<0 && hold>0 && spn_n>0){ double sa=hold/0.86; if(sa>1) sa=1; int fi=(int)(t*1000.0/32.0)%spn_n; snprintf(sp3,sizeof sp3,"%s/spin/%03d.rgba",sp_dir,fi); Tex*st=tex_get(sp3);
-        if(st){ float s1=vw/1920.f, x0=616*vw/1280.f, y0=552*vw/1280.f; glUseProgram(tprog); glUniform1f(uTClipRad,0.f); glBindVertexArray(vao); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,st->tex); glUniform1i(uTSamp,0);
+        if(st){ float s1=vw/1920.f, x0=616*vw/1280.f, y0=552*vw/1280.f; use_program(tprog); glUniform1i(uTI420,0); glUniform1f(uTClipRad,0.f); glBindVertexArray(vao); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,st->tex); glUniform1i(uTSamp,0);
             glUniform4f(uTRect,x0+spn_b[fi][0]*s1,y0+spn_b[fi][1]*s1,spn_b[fi][2]*s1,spn_b[fi][3]*s1); glUniform4f(uTUV,0,0,1,1); glUniform2f(uTView,vw,vh); glUniform1f(uTAlpha,(float)sa*alpha); glUniform2f(uTSize,spn_b[fi][2]*s1,spn_b[fi][3]*s1); glUniform1f(uTRad,0); glDrawArrays(GL_TRIANGLE_STRIP,0,4); } } }
     if(getenv("SPLASHSHOT")){ static int shots=0; static double nt=3.0; if(t>nt && shots<3){ nt+=0.2; shots++; unsigned char*pb=malloc((size_t)vw*vh*4); glReadPixels(0,0,vw,vh,GL_RGBA,GL_UNSIGNED_BYTE,pb); char fn[64]; char leaf[32]; snprintf(leaf,sizeof leaf,"splash-%d.ppm",shots); if (ntv_runtime_path(fn,sizeof fn,leaf)) { free(pb); return; } FILE*fo=ntv_private_file(fn); if(fo){ fprintf(fo,"P6\n%d %d\n255\n",vw,vh); for(int y=vh-1;y>=0;y--) for(int x=0;x<vw;x++){ fwrite(pb+((size_t)y*vw+x)*4,1,3,fo);} fclose(fo);} free(pb);} }
 }
 
 int main(int argc,char**argv){
+    if(argc==2 && !strcmp(argv[1],"--capabilities")){ puts("{\"frameFormats\":[\"rgba\",\"i420\"],\"frameProtocol\":\"NTV1\",\"maxDimension\":8191}"); return 0; }
     char shot_request[PATH_MAX], shot_output[PATH_MAX];
     umask(0077);
     if (ntv_runtime_path(shot_request, sizeof shot_request, "screenshot.request") ||
@@ -330,6 +432,7 @@ int main(int argc,char**argv){
     int W=1280,H=720;
     setenv("SDL_VIDEO_X11_WMCLASS","netflix-tv-linux",0); setenv("SDL_VIDEO_WAYLAND_WMCLASS","netflix-tv-linux",0);
     SDL_SetHint("SDL_AUDIO_DEVICE_APP_NAME","Netflix TV"); SDL_SetHint("SDL_APP_NAME","Netflix TV"); SDL_SetHint("SDL_AUDIO_DEVICE_APP_ICON_NAME","netflix-tv-linux"); SDL_SetHint("SDL_APP_ICON_NAME","netflix-tv-linux"); SDL_SetHint("SDL_AUDIO_DEVICE_STREAM_NAME","Netflix TV"); SDL_SetHint("SDL_AUDIO_DEVICE_STREAM_ROLE","video");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS,"0"); SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS,"0");
     if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO|SDL_INIT_GAMECONTROLLER)!=0 && SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMECONTROLLER)!=0 && SDL_Init(SDL_INIT_VIDEO)!=0){ fprintf(stderr,"SDL: %s\n",SDL_GetError()); return 1; }
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0);
@@ -342,7 +445,8 @@ int main(int argc,char**argv){
     SDL_StartTextInput();
     SDL_GLContext ctx=SDL_GL_CreateContext(win);
     if (!ctx) { fprintf(stderr, "GL_CONTEXT_FAILED: %s\n", SDL_GetError()); SDL_DestroyWindow(win); SDL_Quit(); return 70; }
-    SDL_GL_SetSwapInterval(1); gl_init();
+    int swap_status=SDL_GL_SetSwapInterval(1); gl_init();
+    ntv_viewer_perf_init(&viewer_perf,1,SDL_GL_GetSwapInterval(),swap_status);
     printf("[viewer] lendo cena de: %s (hot-reload). ESC/fechar p/ sair.\n", scenefile);
     Widget*scene=NULL; int vw=1920,vh=1080; long long lastm=0;
     { const char*sd=getenv("SPLASH_DIR"); if(sd && !getenv("NOSPLASH")){ snprintf(sp_dir,sizeof sp_dir,"%s",sd); char cp[640]; snprintf(cp,sizeof cp,"%s/count.txt",sd); FILE*cf=fopen(cp,"r"); if(cf){ if(fscanf(cf,"%d",&sp_n)!=1) sp_n=0; sp_total=sp_n; fclose(cf);} } }
@@ -352,6 +456,7 @@ int main(int argc,char**argv){
     { pthread_t th; for(int w=0;w<2;w++){ if(pthread_create(&th,NULL,tex_worker,NULL)==0) pthread_detach(th); } }
     static double vs_t0=0, vs_last=0, vs_parse=0, vs_draw=0, vs_max=0; static int vs_n=0, vs_slow=0, vs_np=0, vs_na=0; const int vstat=getenv("VIEWSTAT")!=NULL;
     while(running){
+        ntv_viewer_perf_begin(&viewer_perf,ntv_viewer_now_ms());
         double vf0=vstat?SDL_GetPerformanceCounter()*1000.0/SDL_GetPerformanceFrequency():0;
         g_frame++; g_uploads=0; g_anim_seen=0; g_fstart=SDL_GetPerformanceCounter();
         { struct timespec ts; clock_gettime(CLOCK_REALTIME,&ts); g_now_ms=ts.tv_sec*1000.0+ts.tv_nsec/1e6; }
@@ -360,21 +465,17 @@ int main(int argc,char**argv){
         if(g_mouse_shown && SDL_GetTicks()-g_mouse_t>3000){ SDL_ShowCursor(SDL_DISABLE); g_mouse_shown=0; }
         SDL_Event e; while(SDL_PollEvent(&e)){ if(e.type==SDL_QUIT){ ws_track(win); running=0; } if(e.type==SDL_WINDOWEVENT && (e.window.event==SDL_WINDOWEVENT_MAXIMIZED||e.window.event==SDL_WINDOWEVENT_RESTORED||e.window.event==SDL_WINDOWEVENT_RESIZED||e.window.event==SDL_WINDOWEVENT_MOVED||e.window.event==SDL_WINDOWEVENT_SIZE_CHANGED)) ws_track(win); pad_event(&e);
             if(e.type==SDL_TEXTINPUT){ const unsigned char*u=(const unsigned char*)e.text.text; while(*u){ unsigned int cp=0; int n=0; if(*u<0x80){cp=*u;n=1;} else if((*u&0xE0)==0xC0){cp=*u&0x1F;n=2;} else if((*u&0xF0)==0xE0){cp=*u&0x0F;n=3;} else {cp=*u&0x07;n=4;} for(int k=1;k<n&&u[k];k++) cp=(cp<<6)|(u[k]&0x3F); printf("TXT %u\n",cp); u+=n; } fflush(stdout); }
-            if(e.type==SDL_MOUSEMOTION||e.type==SDL_MOUSEBUTTONDOWN||e.type==SDL_MOUSEBUTTONUP){ int mw,mh; SDL_GetWindowSize(win,&mw,&mh); if(mw>0&&mh>0){
-                    int mx=e.type==SDL_MOUSEMOTION?e.motion.x:e.button.x, my=e.type==SDL_MOUSEMOTION?e.motion.y:e.button.y;
-                    Uint32 bs=SDL_GetMouseState(NULL,NULL); int bm=((bs&SDL_BUTTON_LMASK)?1:0)|((bs&SDL_BUTTON_RMASK)?2:0)|((bs&SDL_BUTTON_MMASK)?4:0);
-                    int btn=e.type==SDL_MOUSEMOTION?0:(e.button.button==SDL_BUTTON_LEFT?0:(e.button.button==SDL_BUTTON_MIDDLE?1:2));
-                    printf("MOUSE %s %.5f %.5f %d %d\n",e.type==SDL_MOUSEMOTION?"move":(e.type==SDL_MOUSEBUTTONDOWN?"press":"release"),(double)mx/mw,(double)my/mh,btn,bm); fflush(stdout);
-                    g_mouse_t=SDL_GetTicks(); if(!g_mouse_shown){ SDL_ShowCursor(SDL_ENABLE); g_mouse_shown=1; } } }
+            { int mw,mh,mx,my;SDL_GetWindowSize(win,&mw,&mh);SDL_GetMouseState(&mx,&my);
+              int pointer=ntv_pointer_event(&g_pointer_input,&e,mw,mh,mx,my,!!(SDL_GetModState()&KMOD_SHIFT),stdout);
+              if(pointer){g_mouse_t=SDL_GetTicks();if(pointer==1&&!g_mouse_shown){SDL_ShowCursor(SDL_ENABLE);g_mouse_shown=1;}if(pointer==2&&g_mouse_shown){SDL_ShowCursor(SDL_DISABLE);g_mouse_shown=0;}} }
             if(e.type==SDL_KEYDOWN&&g_mouse_shown){ SDL_ShowCursor(SDL_DISABLE); g_mouse_shown=0; }
-            if(e.type==SDL_MOUSEWHEEL&&(e.wheel.y!=0||e.wheel.x!=0)){ int mw,mh,mx,my; SDL_GetWindowSize(win,&mw,&mh); SDL_GetMouseState(&mx,&my); int dir; if(e.wheel.x!=0) dir=e.wheel.x>0?3:2; else if(SDL_GetModState()&KMOD_SHIFT) dir=e.wheel.y>0?2:3; else dir=e.wheel.y>0?0:1; printf("MOUSE wheel %.5f %.5f %d 0\n",mw>0?(double)mx/mw:0.0,mh>0?(double)my/mh:0.0,dir); fflush(stdout); g_mouse_t=SDL_GetTicks(); }
             if(e.type==SDL_KEYDOWN&&e.key.keysym.sym==SDLK_F11&&!e.key.repeat){ SDL_SetWindowFullscreen(win,(SDL_GetWindowFlags(win)&SDL_WINDOW_FULLSCREEN_DESKTOP)?0:SDL_WINDOW_FULLSCREEN_DESKTOP); ws_track(win); }
             if(e.type==SDL_KEYDOWN||e.type==SDL_KEYUP){ const char*nm=NULL; switch(e.key.keysym.sym){ case SDLK_UP:nm="up";break; case SDLK_DOWN:nm="down";break; case SDLK_LEFT:nm="left";break; case SDLK_RIGHT:nm="right";break;
                     case SDLK_RETURN:case SDLK_KP_ENTER:nm="enter";break; case SDLK_BACKSPACE:nm="backspace";break; case SDLK_ESCAPE:nm="back";break;  case SDLK_PAGEUP:nm="pageup";break; case SDLK_PAGEDOWN:nm="pagedown";break; default:break; }
                 if(nm){ printf("KEY %s %d %d\n",nm,e.type==SDL_KEYDOWN,e.key.repeat); fflush(stdout); } } }
         struct stat st; if(stat(scenefile,&st)==0 && (st.st_mtim.tv_sec*1000000000LL+st.st_mtim.tv_nsec)!=lastm){ lastm=st.st_mtim.tv_sec*1000000000LL+st.st_mtim.tv_nsec;
             double pp0=vstat?SDL_GetPerformanceCounter()*1000.0/SDL_GetPerformanceFrequency():0; Widget*ns=parse_scene(scenefile,&vw,&vh); if(ns){ wfree(scene); scene=ns; } if(vstat){ vs_parse+=SDL_GetPerformanceCounter()*1000.0/SDL_GetPerformanceFrequency()-pp0; vs_np++; } }
-        int dw,dh; SDL_GL_GetDrawableSize(win,&dw,&dh); glViewport(0,0,dw,dh); g_dw=dw; g_dh=dh; glUseProgram(prog);
+        int dw,dh; SDL_GL_GetDrawableSize(win,&dw,&dh); glViewport(0,0,dw,dh); g_dw=dw; g_dh=dh; use_program(prog);
         glClearColor(0.02f,0.02f,0.02f,1); glClear(GL_COLOR_BUFFER_BIT);
         double vf1=vstat?SDL_GetPerformanceCounter()*1000.0/SDL_GetPerformanceFrequency():0;
         if(scene) draw(scene,0,0,1,1,vw,vh);
@@ -385,11 +486,14 @@ int main(int argc,char**argv){
         if(getenv("SNAP") && ++frames==(getenv("SNAPFRAMES")?atoi(getenv("SNAPFRAMES")):90)){ int pw=dw,ph=dh; unsigned char*px=malloc(pw*ph*4); glReadPixels(0,0,pw,ph,GL_RGBA,GL_UNSIGNED_BYTE,px);
             FILE*o=ntv_private_file(getenv("SNAP")); if (!o) { free(px); running=0; continue; } fprintf(o,"P6\n%d %d\n255\n",pw,ph); for(int y=ph-1;y>=0;y--) for(int x=0;x<pw;x++){ fwrite(px+(y*pw+x)*4,1,3,o);} fclose(o); free(px); running=0; }
         if(access(shot_request,F_OK)==0){ unlink(shot_request); int sw=g_dw,sh=g_dh; unsigned char*pp=malloc((size_t)sw*sh*4); if(pp){ glPixelStorei(GL_PACK_ALIGNMENT,1); glReadPixels(0,0,sw,sh,GL_RGBA,GL_UNSIGNED_BYTE,pp); FILE*fo=ntv_private_file(shot_output); if(fo){ fprintf(fo,"P6\n%d %d\n255\n",sw,sh); for(int y=sh-1;y>=0;y--) for(int x=0;x<sw;x++) fwrite(pp+((size_t)y*sw+x)*4,1,3,fo); fclose(fo); } free(pp); } }
-        SDL_GL_SwapWindow(win);
+        double swap_start=ntv_viewer_now_ms(); SDL_GL_SwapWindow(win);
+        double swap_finished=ntv_viewer_now_ms(); ntv_viewer_perf_end(&viewer_perf,swap_start,swap_finished);
+        ntv_viewer_perf_report(&viewer_perf,swap_finished,0);
         { static Uint32 vlast=0; Uint32 nw=SDL_GetTicks(); if(g_vidnow) vlast=nw; int want=(nw-vlast)<2500;
           if(want!=g_vidinh){ g_vidinh=want; if(want) SDL_DisableScreenSaver(); else SDL_EnableScreenSaver(); }
           g_vidnow=0; }
         if(vstat){ double nw=SDL_GetPerformanceCounter()*1000.0/SDL_GetPerformanceFrequency(); double ft=nw-vf0; vs_n++; if(g_anim_seen) vs_na++; if(ft>vs_max) vs_max=ft; if(ft>25){ vs_slow++; fprintf(stderr,"[viewstat-lento] total=%.0fms pre-draw(poll+parse)=%.0f draw=%.0f swap+resto=%.0f uploads=%d\n",ft,vf1-vf0,vf2-vf1,nw-vf2,g_uploads); } if(vs_t0==0) vs_t0=nw; if(nw-vs_t0>2000){ fprintf(stderr,"[viewstat] fps=%.1f frame_max=%.0fms lentos(>25ms)=%d cenas/s=%.1f anim_quadros/s=%.1f parse_ms_medio=%.2f\n", vs_n*1000.0/(nw-vs_t0), vs_max, vs_slow, vs_np*1000.0/(nw-vs_t0), vs_na*1000.0/(nw-vs_t0), vs_np?vs_parse/vs_np:0); vs_t0=nw; vs_n=0; vs_na=0; vs_max=0; vs_slow=0; vs_np=0; vs_parse=0; } }
     }
+    ntv_viewer_perf_report(&viewer_perf,ntv_viewer_now_ms(),1);
     ws_track(win); SDL_GL_DeleteContext(ctx); SDL_DestroyWindow(win); SDL_Quit(); return 0;
 }

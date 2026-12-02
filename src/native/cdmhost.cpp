@@ -21,6 +21,7 @@
 #include <chrono>
 #include <functional>
 #include <algorithm>
+#include <csignal>
 
 typedef std::vector<uint8_t> Bytes;
 #define LOG(...) do { fprintf(stderr, "[cdm] " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
@@ -28,18 +29,39 @@ typedef std::vector<uint8_t> Bytes;
 static char SOCK_PATH[108];
 static const char* provisioning_url() { return getenv("NETFLIX_TV_PROVISION_URL"); }
 static std::string g_store_dir;
+static bool g_policy_probe = false;
 
 static cdm::ContentDecryptionModule_10* g_cdm = nullptr;
 static std::mutex g_cdm_mx;
 static std::mutex g_st_mx;
 static std::condition_variable g_cv;
-struct Prom { bool done = false, ok = false; std::string sid, err; };
+struct Prom {
+    bool done = false, ok = false, has_key_status = false, has_exception = false;
+    uint32_t key_status = 0, exception = 0;
+    std::string sid, err;
+};
 static std::map<uint32_t, Prom> g_proms;
 static uint32_t g_next_prom = 1;
 struct Msg { uint32_t type; Bytes data; };
 static std::map<std::string, std::deque<Msg>> g_msgs;
 static bool g_init_done = false, g_init_ok = false;
 static std::map<std::string, std::string> g_keystatus;
+// Diagnostic status metadata only: identifiers remain in memory and are never logged.
+static std::map<std::string, std::map<Bytes, uint32_t>> g_key_states;
+static void report_no_usable_key(const uint8_t* key_id, size_t length) {
+    std::lock_guard<std::mutex> lock(g_st_mx);
+    Bytes wanted(key_id, key_id + length);
+    unsigned matched = 0, usable = 0, restricted = 0, other = 0;
+    for (const auto& session : g_key_states) {
+        auto entry = session.second.find(wanted);
+        if (entry == session.second.end()) continue;
+        matched++;
+        if (entry->second == cdm::kUsable) usable++;
+        else if (entry->second == cdm::kOutputRestricted) restricted++;
+        else other++;
+    }
+    LOG("NO_USABLE_KEY matched=%u usable=%u output_restricted=%u other=%u", matched, usable, restricted, other);
+}
 
 struct Timer { std::chrono::steady_clock::time_point due; void* ctx; };
 static std::mutex g_tm_mx;
@@ -133,23 +155,51 @@ class Host : public cdm::Host_10 {
     }
     cdm::Time GetCurrentWallTime() override { return (double)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count() / 1000.0; }
     void OnInitialized(bool ok) override { std::lock_guard<std::mutex> l(g_st_mx); g_init_done = true; g_init_ok = ok; g_cv.notify_all(); }
-    void OnResolveKeyStatusPromise(uint32_t id, cdm::KeyStatus) override { resolve(id, ""); }
-    void OnResolveNewSessionPromise(uint32_t id, const char* sid, uint32_t n) override { resolve(id, sid ? std::string(sid, n) : std::string()); }
+    void OnResolveKeyStatusPromise(uint32_t id, cdm::KeyStatus status) override {
+        if (!g_policy_probe) { resolve(id, ""); return; }
+        std::lock_guard<std::mutex> l(g_st_mx);
+        auto entry = g_proms.find(id);
+        if (entry == g_proms.end() || entry->second.done) return;
+        entry->second.done = true; entry->second.ok = true;
+        entry->second.has_key_status = true; entry->second.key_status = (uint32_t)status;
+        g_cv.notify_all();
+    }
+    void OnResolveNewSessionPromise(uint32_t id, const char* sid, uint32_t n) override { resolve(id, !g_policy_probe && sid ? std::string(sid, n) : std::string()); }
     void OnResolvePromise(uint32_t id) override { resolve(id, ""); }
     void OnRejectPromise(uint32_t id, cdm::Exception ex, uint32_t sys, const char* msg, uint32_t n) override {
+        if (g_policy_probe) {
+            std::lock_guard<std::mutex> l(g_st_mx);
+            auto entry = g_proms.find(id);
+            if (entry == g_proms.end() || entry->second.done) return;
+            entry->second.done = true; entry->second.ok = false;
+            entry->second.has_exception = true; entry->second.exception = (uint32_t)ex;
+            g_cv.notify_all(); return;
+        }
         std::lock_guard<std::mutex> l(g_st_mx); Prom& p = g_proms[id]; p.done = true; p.ok = false;
         p.err = "exception " + std::to_string((int)ex) + " sys " + std::to_string(sys) + ": " + std::string(msg ? msg : "", msg ? n : 0); g_cv.notify_all();
     }
     void OnSessionMessage(const char* sid, uint32_t sn, cdm::MessageType t, const char* m, uint32_t mn) override {
+        if (g_policy_probe) return;
         LOG("SESSION_MESSAGE type=%d bytes=%u", (int)t, mn);
         std::lock_guard<std::mutex> l(g_st_mx); g_msgs[std::string(sid, sn)].push_back({ (uint32_t)t, Bytes((const uint8_t*)m, (const uint8_t*)m + mn) }); g_cv.notify_all();
     }
     void OnSessionKeysChange(const char* sid, uint32_t sn, bool, const cdm::KeyInformation* ki, uint32_t n) override {
+        if (g_policy_probe) return;
+        uint32_t counts[8] = {0};
+        std::map<Bytes, uint32_t> states;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t status = (uint32_t)ki[i].status;
+            counts[status < 7 ? status : 7]++;
+            if (ki[i].key_id && ki[i].key_id_size == 16 && states.size() < 1024) states[Bytes(ki[i].key_id, ki[i].key_id + 16)] = status;
+        }
         std::string s; for (uint32_t i = 0; i < n; i++) { char kh[80] = {0}; for (uint32_t q = 0; q < ki[i].key_id_size && q < 16; q++) snprintf(kh + q * 2, 3, "%02x", ki[i].key_id[q]); s += std::string(kh) + ":" + std::to_string((int)ki[i].status) + "/sys" + std::to_string(ki[i].system_code) + " "; }
-        std::lock_guard<std::mutex> l(g_st_mx); g_keystatus[std::string(sid, sn)] = s; LOG("KEY_STATUS_CHANGED count=%u", n); g_cv.notify_all();
+        std::lock_guard<std::mutex> l(g_st_mx); g_keystatus[std::string(sid, sn)] = s; g_key_states[std::string(sid, sn)] = std::move(states);
+        LOG("KEY_STATUS_CHANGED count=%u", n);
+        LOG("KEY_STATUS_SUMMARY usable=%u internal_error=%u expired=%u output_restricted=%u output_downscaled=%u pending=%u released=%u unknown=%u", counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7]);
+        g_cv.notify_all();
     }
     void OnExpirationChange(const char* sid, uint32_t sn, cdm::Time t) override { LOG("SESSION_EXPIRATION_CHANGED"); }
-    void OnSessionClosed(const char*, uint32_t) override {}
+    void OnSessionClosed(const char* sid, uint32_t length) override { std::lock_guard<std::mutex> lock(g_st_mx); g_key_states.erase(std::string(sid, length)); }
     void SendPlatformChallenge(const char*, uint32_t, const char*, uint32_t) override {}
     void EnableOutputProtection(uint32_t) override {}
     void QueryOutputProtectionStatus() override {
@@ -159,8 +209,12 @@ class Host : public cdm::Host_10 {
     }
 
     void OnDeferredInitializationDone(cdm::StreamType, cdm::Status) override {}
-    cdm::FileIO* CreateFileIO(cdm::FileIOClient* c) override { return new HFileIO(c); }
+    cdm::FileIO* CreateFileIO(cdm::FileIOClient* c) override { return g_policy_probe ? nullptr : new HFileIO(c); }
     void RequestStorageId(uint32_t v) override {
+        if (g_policy_probe) {
+            post_task([v]() { if (g_cdm) g_cdm->OnStorageId(v, nullptr, 0); });
+            return;
+        }
 
         Bytes id = read_file(g_store_dir + "/.storage_id");
         if (id.size() != 32) { id.resize(32); FILE* r = fopen("/dev/urandom", "rb"); if (r) { if (fread(id.data(), 1, 32, r) != 32) {} fclose(r); } FILE* w = ntv_private_file((g_store_dir + "/.storage_id").c_str()); if (w) { fwrite(id.data(), 1, 32, w); fclose(w); } }
@@ -168,7 +222,14 @@ class Host : public cdm::Host_10 {
         post_task([v, id]() { if (g_cdm) g_cdm->OnStorageId(v, id.data(), (uint32_t)id.size()); });
     }
  private:
-    void resolve(uint32_t id, const std::string& sid) { std::lock_guard<std::mutex> l(g_st_mx); Prom& p = g_proms[id]; p.done = true; p.ok = true; p.sid = sid; g_cv.notify_all(); }
+    void resolve(uint32_t id, const std::string& sid) {
+        std::lock_guard<std::mutex> l(g_st_mx);
+        if (g_policy_probe) {
+            auto entry = g_proms.find(id);
+            if (entry == g_proms.end() || entry->second.done) return;
+        }
+        Prom& p = g_proms[id]; p.done = true; p.ok = true; p.sid = sid; g_cv.notify_all();
+    }
 };
 static Host g_host;
 static void* get_host(int ver, void*) { return ver == 10 ? (void*)static_cast<cdm::Host_10*>(&g_host) : nullptr; }
@@ -407,7 +468,7 @@ static bool decrypt_segment(const Track& t, Bytes& seg, std::string& err, Bytes*
                         }
                         HDecrypted blk; cdm::Status st;
                         { std::lock_guard<std::mutex> l(g_cdm_mx); st = g_cdm->Decrypt(in, &blk); }
-                        if (st != cdm::kSuccess) { char ih[40]; for (int q = 0; q < 16; q++) snprintf(ih + q * 2, 3, "%02x", iv16[q]); std::string ss; for (size_t q = 0; q < e.subs.size() && q < 4; q++) ss += std::to_string(e.subs[q].clear_bytes) + "/" + std::to_string(e.subs[q].cipher_bytes) + " "; LOG("DECRYPT_FAILED status=%d", (int)st); err = "Decrypt status " + std::to_string((int)st); return false; }
+                        if (st != cdm::kSuccess) { LOG("DECRYPT_FAILED status=%d", (int)st); if (st == cdm::kNoKey) report_no_usable_key(t.kid, sizeof t.kid); err = "Decrypt status " + std::to_string((int)st); return false; }
                         cdm::Buffer* ob = blk.DecryptedBuffer(); if (!ob || ob->Size() != ssz) { err = "tamanho decriptado inesperado"; return false; }
                         memcpy(&seg[sp], ob->Data(), ssz); done++;
                     }
@@ -441,7 +502,7 @@ static int handle(uint32_t op, const std::vector<Bytes>& a, std::vector<Bytes>& 
     case OP_CLOSE_SESSION: {
         if (a.size() < 1) return 1; std::string sid = S(a[0]); uint32_t id = new_promise(); LOG("SESSION_CLOSE");
         { std::lock_guard<std::mutex> l(g_cdm_mx); g_cdm->CloseSession(id, sid.data(), (uint32_t)sid.size()); }
-        Prom p; wait_promise(id, p, 5000); { std::lock_guard<std::mutex> l(g_st_mx); g_msgs.erase(sid); g_keystatus.erase(sid); } return 0; }
+        Prom p; wait_promise(id, p, 5000); { std::lock_guard<std::mutex> l(g_st_mx); g_msgs.erase(sid); g_keystatus.erase(sid); g_key_states.erase(sid); } return 0; }
     case OP_SET_CERT: {
         if (a.size() < 1) return 1; uint32_t id = new_promise();
         { std::lock_guard<std::mutex> l(g_cdm_mx); g_cdm->SetServerCertificate(id, a[0].data(), (uint32_t)a[0].size()); }
@@ -489,8 +550,113 @@ static void client_thread(int fd) {
     close(fd);
 }
 
+static const char* policy_key_status_name(uint32_t status) {
+    switch (status) {
+        case cdm::kUsable: return "usable";
+        case cdm::kInternalError: return "internal-error";
+        case cdm::kExpired: return "expired";
+        case cdm::kOutputRestricted: return "output-restricted";
+        case cdm::kOutputDownscaled: return "output-downscaled";
+        case cdm::kStatusPending: return "status-pending";
+        case cdm::kReleased: return "released";
+        default: return "unknown";
+    }
+}
+
+static int policy_probe_error(const char* code, int exit_code) {
+    printf("{\"schemaVersion\":1,\"diagnostic\":\"CDM_POLICY_PROBE\",\"error\":\"%s\"}\n", code);
+    return exit_code;
+}
+
+static void policy_probe_deadline(int) {
+    static const char message[] = "{\"schemaVersion\":1,\"diagnostic\":\"CDM_POLICY_PROBE\",\"error\":\"DEADLINE_EXCEEDED\"}\n";
+    ssize_t ignored = write(STDOUT_FILENO, message, sizeof(message) - 1);
+    (void)ignored;
+    _exit(124);
+}
+
+static int policy_probe_main(int argc, char** argv) {
+    if (argc != 3 || argv[2][0] != '/') return policy_probe_error("ABSOLUTE_CDM_LIBRARY_REQUIRED", 64);
+    g_policy_probe = true;
+    // A hard deadline also covers a library call that never returns.
+    struct sigaction action{};
+    action.sa_handler = policy_probe_deadline;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGALRM, &action, nullptr)) return policy_probe_error("DEADLINE_UNAVAILABLE", 73);
+    alarm(15);
+    char store[PATH_MAX];
+    if (ntv_runtime_path(store, sizeof store, "policy-probe-XXXXXX"))
+        return policy_probe_error("PRIVATE_RUNTIME_DIR_REQUIRED", 64);
+    if (!mkdtemp(store)) return policy_probe_error("PRIVATE_STORAGE_UNAVAILABLE", 73);
+    g_store_dir = store;
+    // The persistent-store and initialization environment overrides are ignored.
+    void* library = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
+    if (!library) { rmdir(store); return policy_probe_error("CDM_LIBRARY_LOAD_FAILED", 1); }
+    auto initialize = (void (*)())dlsym(library, "InitializeCdmModule_4");
+    auto create = (void* (*)(int, const char*, uint32_t, GetCdmHostFunc, void*))dlsym(library, "CreateCdmInstance");
+    if (!initialize || !create) { rmdir(store); return policy_probe_error("CDM_ENTRYPOINTS_UNAVAILABLE", 1); }
+    initialize();
+    std::thread(timer_thread).detach();
+    const char* key_system = "com.widevine.alpha";
+    g_cdm = (cdm::ContentDecryptionModule_10*)create(10, key_system, (uint32_t)strlen(key_system), get_host, nullptr);
+    if (!g_cdm) { rmdir(store); return policy_probe_error("CDM_INTERFACE_UNAVAILABLE", 1); }
+    {
+        std::lock_guard<std::mutex> lock(g_cdm_mx);
+        g_cdm->Initialize(false, false, false);
+    }
+    {
+        std::unique_lock<std::mutex> lock(g_st_mx);
+        if (!g_cv.wait_for(lock, std::chrono::seconds(5), [] { return g_init_done; })) {
+            rmdir(store); return policy_probe_error("INITIALIZATION_TIMEOUT", 124);
+        }
+        if (!g_init_ok) { rmdir(store); return policy_probe_error("INITIALIZATION_FAILED", 1); }
+    }
+    struct Result { bool completed = false; Prom promise; } results[2];
+    const cdm::HdcpVersion policies[] = { cdm::kHdcpVersionNone, cdm::kHdcpVersion2_2 };
+    for (unsigned index = 0; index < 2; index++) {
+        uint32_t id = new_promise();
+        {
+            std::lock_guard<std::mutex> lock(g_cdm_mx);
+            cdm::Policy policy{ policies[index] };
+            g_cdm->GetStatusForPolicy(id, policy);
+        }
+        results[index].completed = wait_promise(id, results[index].promise, 3000);
+        if (!results[index].completed) {
+            std::lock_guard<std::mutex> lock(g_st_mx);
+            g_proms.erase(id);
+        }
+    }
+    printf("{\"schemaVersion\":1,\"diagnostic\":\"CDM_POLICY_PROBE\",\"hardwareSecureCodecs\":false,\"persistentState\":false,\"outputProtectionVerified\":false,\"policies\":[");
+    int exit_code = 0;
+    for (unsigned index = 0; index < 2; index++) {
+        const auto& result = results[index];
+        const auto& promise = result.promise;
+        const char* outcome = !result.completed ? "timeout" : !promise.ok ? "rejected" : !promise.has_key_status ? "invalid-callback" : "resolved";
+        if (!result.completed) exit_code = 124;
+        else if ((!promise.ok || !promise.has_key_status) && !exit_code) exit_code = 2;
+        printf("%s{\"minimumHdcpVersion\":\"%s\",\"result\":\"%s\",\"keyStatus\":", index ? "," : "", index ? "2.2" : "none", outcome);
+        if (result.completed && promise.ok && promise.has_key_status)
+            printf("%u,\"keyStatusName\":\"%s\"", promise.key_status, policy_key_status_name(promise.key_status));
+        else printf("null,\"keyStatusName\":null");
+        printf(",\"exceptionCode\":");
+        if (promise.has_exception) printf("%u", promise.exception); else printf("null");
+        printf("}");
+    }
+    printf("]}\n");
+    rmdir(store);
+    alarm(0);
+    return exit_code;
+}
+
 int main(int argc, char** argv) {
     umask(0077);
+    if (argc >= 2 && !strcmp(argv[1], "--policy-probe")) {
+        int result = policy_probe_main(argc, argv);
+        fflush(stdout);
+        // The probe has no sessions or persistent state; exit without racing the
+        // detached timer worker against destruction of process-global objects.
+        _exit(result);
+    }
     char store[PATH_MAX];
     if (ntv_runtime_path(SOCK_PATH, sizeof SOCK_PATH, "cdm.sock") ||
         ntv_runtime_path(store, sizeof store, "cdm-store")) {

@@ -50,3 +50,25 @@ test('interactive TV launch does not autoexit and never imports account state', 
   assert.equal(fs.statSync(plan.runtimeDirectory).mode & 0o777, 0o700);
   assert.equal(fs.statSync(plan.dataDirectory).mode & 0o777, 0o700);
 });
+
+test('I420 launch rejects old viewers and accepts only a matching native frame protocol', t => {
+  const f = fixture(t);
+  assert.throws(() => prepareCompatibility({ assetsDir: f.assets, nativeDir: f.native, frameFormat: 'i420' }), { code: 'FRAME_FORMAT_UNSUPPORTED' });
+  const viewer = path.join(f.native, 'scene_viewer');
+  fs.writeFileSync(viewer, '#!/bin/sh\nprintf \'%s\\n\' \'{"frameProtocol":"NTV1","frameFormats":["rgba","i420"]}\'\n', { mode: 0o700 });
+  const plan = prepareCompatibility({ assetsDir: f.assets, nativeDir: f.native, frameFormat: 'i420', videoDecoder: 'nvdec' });
+  t.after(() => fs.rmSync(plan.env.NETFLIX_TV_FRAME_DIR, { recursive: true, force: true }));
+  assert.equal(plan.env.NETFLIX_TV_FRAME_FORMAT, 'i420');
+  assert.equal(plan.env.NETFLIX_TV_VIDEO_DECODER, 'nvdec');
+  assert.equal(plan.env.CDM_OPS, 'none');
+  assert.equal(plan.env.NODE_TLS_REJECT_UNAUTHORIZED, '1');
+});
+
+test('decoder options are explicit and cannot inject arbitrary commands or native flags', () => {
+  const args = parseArgs(['--video-decoder', 'nvdec', '--frame-format', 'i420']);
+  assert.equal(args.videoDecoder, 'nvdec'); assert.equal(args.frameFormat, 'i420');
+  assert.throws(() => parseArgs(['--video-decoder', 'nvdec; command']), { code: 'INVALID_CONFIG' });
+  assert.throws(() => parseArgs(['--frame-format', 'hardware-secure']), { code: 'INVALID_CONFIG' });
+  assert.throws(() => parseArgs(['--video-codecs', 'h264-hevc']), { code: 'INVALID_CONFIG' });
+  assert.equal(parseArgs(['--video-codecs', 'h264-hevc', '--video-decoder', 'nvdec']).videoCodecs, 'h264-hevc');
+});

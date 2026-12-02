@@ -11,6 +11,9 @@ const HELP = `Netflix TV/Console App for Linux — development runtime\n\nUsage:
   --native-dir DIR           Built native helper directory
   --build-id ID              Explicit UI generation (default 20261016_37301)
   --ui-mode MODE             service (default) or guarded modern TV navigation
+  --video-decoder MODE       software (default) or try nvdec for compressed video
+  --frame-format FORMAT      rgba (default) or i420 GPU conversion for CDM frames
+  --video-codecs SET         h264 (default) or experimental h264-hevc with NVDEC probe
   --diagnostic               Use the separate native-contract diagnostic engine
   --screenshot FILE          Capture the actual native window to a private PPM
   --snapshot-frames N        Native frame capture delay (default 900)
@@ -24,7 +27,7 @@ function parseArgs(argv) {
     if (arg === '--diagnostic') { values.backend = 'diagnostic'; values.headless = true; if (values.seconds === undefined) values.seconds = 25; continue; }
     if (arg === '--check') { values.check = true; continue; }
     if (arg === '--headless') { values.headless = true; continue; }
-    const keys = { '--config': 'config', '--profile': 'profile', '--bundle-manifest': 'bundleManifest', '--ca-file': 'caFile', '--seconds': 'seconds', '--assets-dir': 'assetsDir', '--native-dir': 'nativeDir', '--build-id': 'buildId', '--screenshot': 'screenshot', '--snapshot-frames': 'snapshotFrames', '--display-backend': 'displayBackend', '--test-input': 'testInput', '--ui-mode': 'uiMode' };
+    const keys = { '--config': 'config', '--profile': 'profile', '--bundle-manifest': 'bundleManifest', '--ca-file': 'caFile', '--seconds': 'seconds', '--assets-dir': 'assetsDir', '--native-dir': 'nativeDir', '--build-id': 'buildId', '--screenshot': 'screenshot', '--snapshot-frames': 'snapshotFrames', '--display-backend': 'displayBackend', '--test-input': 'testInput', '--ui-mode': 'uiMode', '--video-decoder': 'videoDecoder', '--frame-format': 'frameFormat', '--video-codecs': 'videoCodecs' };
     if (!(arg in keys) || i + 1 >= argv.length) throw Object.assign(new Error('Invalid command line. Use --help.'), { code: 'ARGUMENTS' });
     const value = argv[++i];
     if (arg === '--config') config = value;

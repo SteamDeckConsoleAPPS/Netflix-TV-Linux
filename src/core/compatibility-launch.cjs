@@ -1,9 +1,11 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { superviseCompatibility } = require('./compatibility-supervisor.cjs');
 const { appPaths, ensurePrivateDirectory, createRunDirectory, createFrameDirectory } = require('./paths.cjs');
 const { fail } = require('./errors.cjs');
+const { STREAMING_POOL_BYTES } = require('./media-budget.cjs');
 function ownedDirectory(directory) {
   const resolved = path.resolve(directory); const stat = fs.lstatSync(resolved);
   if (!stat.isDirectory() || stat.isSymbolicLink() || (process.getuid && stat.uid !== process.getuid())) fail('UNSAFE_ASSETS', 'External assets must be in an owned regular directory.');
@@ -18,16 +20,32 @@ function prepareCompatibility(options) {
   if (!/^\d{8}_\d{4,8}$/.test(build)) fail('INVALID_BUILD', 'Invalid external UI build selection.');
   const uiMode = options.uiMode || 'service';
   if (!['service', 'modern'].includes(uiMode)) fail('INVALID_CONFIG', 'uiMode must be service or modern.');
+  const videoDecoder = options.videoDecoder || 'software', frameFormat = options.frameFormat || 'rgba';
+  if (!['software', 'nvdec'].includes(videoDecoder) || !['rgba', 'i420'].includes(frameFormat)) fail('INVALID_CONFIG', 'Invalid video decoder or frame format.');
+  const videoCodecs = options.videoCodecs || 'h264';
+  if (!['h264', 'h264-hevc'].includes(videoCodecs) || (videoCodecs === 'h264-hevc' && videoDecoder !== 'nvdec')) fail('INVALID_CONFIG', 'Experimental HEVC requires the explicit nvdec decoder setting.');
   for (const relative of [`tvui/apps/gibbontvui/${build}/release/darwinBootstrap.js`, 'boot/upgrade_policy.json', 'boot/nonmember_policy.txt']) {
     const file = path.join(assets, relative); const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink()) fail('MISSING_ASSETS', 'Required external UI or boot configuration is missing.');
   }
   for (const name of ['scene_viewer', 'cdmhost']) { const file = path.join(native, name); const stat = fs.lstatSync(file); if (!stat.isFile() || stat.isSymbolicLink() || !(stat.mode & 0o111)) fail('NATIVE_BUILD_REQUIRED', 'Build the native renderer and media host first.'); }
+  if (frameFormat === 'i420') {
+    const probe = spawnSync(path.join(native, 'scene_viewer'), ['--capabilities'], { encoding: 'utf8', timeout: 1500, maxBuffer: 16384, windowsHide: true });
+    let capabilities;
+    try { capabilities = JSON.parse(probe.stdout); } catch {}
+    if (probe.error || probe.status !== 0 || capabilities?.frameProtocol !== 'NTV1' || !Array.isArray(capabilities.frameFormats) || !capabilities.frameFormats.includes('i420')) fail('FRAME_FORMAT_UNSUPPORTED', 'The selected viewer does not support I420 frames. Rebuild the viewer or select rgba.');
+  }
+  let codecProbe;
+  if (videoCodecs === 'h264-hevc') {
+    codecProbe = require('./video-capabilities.cjs').probeNvdecHevc();
+    if (!codecProbe.hevcMain || !codecProbe.hevcMain10 || codecProbe.maxLevel !== 50) fail('HEVC_DECODER_UNAVAILABLE', 'The requested HEVC decoder did not pass its actual 4K decode probes. Select h264 to continue.');
+  }
   const paths = appPaths();
   const data = ensurePrivateDirectory(path.join(paths.data, 'profiles', options.profile || 'default'));
   ensurePrivateDirectory(path.join(paths.cache, build));
   const state = ensurePrivateDirectory(path.join(paths.state, 'runs'));
   const runtime = createRunDirectory(state);
+  fs.writeFileSync(path.join(runtime, 'video-capabilities.json'), JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(), videoDecoderRequested: videoDecoder, frameFormat, videoCodecs, streamingBufferBudgetBytes: STREAMING_POOL_BYTES, codecProbe: codecProbe || null, protectedOutputVerified: false }) + '\n', { mode: 0o600, flag: 'wx' });
   const cache = runtime;
   const fonts = ensurePrivateDirectory(path.join(runtime, 'fonts'));
   const suppliedFonts = path.join(assets, 'fonts');
@@ -41,8 +59,13 @@ function prepareCompatibility(options) {
     PATH: '/usr/local/bin:/usr/bin:/bin', HOME: data, LANG: process.env.LANG || 'en_US.UTF-8',
     NETFLIX_TV_ASSETS_DIR: assets, NETFLIX_TV_NATIVE_DIR: native,
     NETFLIX_TV_DATA_DIR: data, NETFLIX_TV_CACHE_DIR: cache,
+    NETFLIX_TV_SCRIPT_CACHE_DIR: ensurePrivateDirectory(path.join(paths.cache,'scripts')),
     NETFLIX_TV_RUNTIME_DIR: runtime, NETFLIX_TV_CDM_STORE_DIR: ensurePrivateDirectory(path.join(data, 'cdm-store')),
     NETFLIX_TV_BUILD_ID: build, NETFLIX_TV_UI_MODE: uiMode, TMPDIR: runtime, CDM_SOCK: path.join(runtime, 'cdm.sock'),
+    NETFLIX_TV_VIDEO_DECODER: videoDecoder, NETFLIX_TV_FRAME_FORMAT: frameFormat,
+    NETFLIX_TV_VIDEO_CODECS: videoCodecs,
+    NETFLIX_TV_HEVC_MAIN_VERIFIED: codecProbe?.hevcMain ? '1' : '0',
+    NETFLIX_TV_HEVC_MAIN10_VERIFIED: codecProbe?.hevcMain10 ? '1' : '0',
     JAR_FILE: path.join(data, 'cookies.json'), SCENE_FILE: path.join(runtime, 'scene.txt'),
     NODESKTOPENTRY: '1', CDM_OPS: 'none', NETFLIX_TV_TTS: '0', NOIDLEKICK: '1',
     NOSPLASH: '1', WINDOW: options.headless ? '0' : '1',

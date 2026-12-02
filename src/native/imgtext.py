@@ -4,10 +4,12 @@ import sys, json, struct, subprocess, functools, re
 from PIL import Image, ImageDraw, ImageFont
 
 @functools.lru_cache(maxsize=64)
-def font_path(family, weight):
+def font_path(family, weight, font_style=None):
     fam = {"Netflix_Sans": "Noto Sans", "NetflixSans": "Noto Sans"}.get(family, family or "Noto Sans")
     w = (weight or "normal")
     style = "bold" if w in ("bold", "heavy", "black", 700, 800, 900) else ("light" if w in ("light", "thin") else "regular")
+    if font_style in ("italic", "oblique"):
+        style = ("bold italic" if style == "bold" else "italic")
     try:
         out = subprocess.run(["fc-match", "-f", "%{file}", f"{fam}:style={style}"], capture_output=True, text=True, timeout=5).stdout.strip()
         if out:
@@ -58,7 +60,7 @@ class Face:
         px = r.get("size", 16)
         paths = [p for p in (r.get("fonts") or []) if p]
         if not paths:
-            paths = [font_path(r.get("family"), r.get("weight"))]
+            paths = [font_path(r.get("family"), r.get("weight"), r.get("style"))]
         self.fonts = [(p, load_font(p, px)) for p in paths]
         self.px = px
         self.ls = float(r.get('letterSpacing') or 0)
@@ -104,73 +106,156 @@ class Face:
                 d.text((x, y), t, font=f, fill=fill)
                 x += d.textlength(t, font=f)
 
-def parse_rich(t):
-    t = re.sub(r'<br\s*/?>', '\n', t)
-    segs, bold, pos = [], False, 0
-    for m in re.finditer(r'</?(b|strong|i|em)>', t):
-        if m.start() > pos: segs.append((t[pos:m.start()], bold))
-        if m.group(1) in ('b', 'strong'): bold = not m.group(0).startswith('</')
-        pos = m.end()
-    if pos < len(t): segs.append((t[pos:], bold))
-    return segs
-
-class RichLine:
-    def __init__(self, r, face):
-        self.face = face
-        bf = r.get("fontsBold")
-        self.bface = Face(dict(r, fonts=bf)) if bf else face
-    def segs(self, text): return parse_rich(text)
-    def length(self, d, text): return sum((self.bface if b else self.face).length(d, t) for t, b in parse_rich(text))
-    def draw(self, d, x, y, text, fill):
-        for t, b in parse_rich(text):
-            f = self.bface if b else self.face
-            f.draw(d, x, y, t, fill); x += f.length(d, t)
-
 def parse_color(c, default=(255, 255, 255, 255)):
-    if isinstance(c, str) and c.startswith("#"):
+    if isinstance(c, str) and re.fullmatch(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", c):
         h = c[1:]
         if len(h) == 6: h += "ff"
-        if len(h) == 8:
-            return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4, 6))
+        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4, 6))
     if isinstance(c, dict):
-        return (int(c.get("r", 255)), int(c.get("g", 255)), int(c.get("b", 255)), int(c.get("a", 255)))
+        try:
+            return tuple(max(0, min(255, int(c.get(k, 255)))) for k in ('r', 'g', 'b', 'a'))
+        except (ValueError, TypeError, OverflowError):
+            pass
     return default
 
-def wrap_lines(draw, text, face, width):
-    if not width:
-        return text.split("\n")
-    lines = []
-    for para in text.split("\n"):
-        cur = ""
-        for word in para.split(" "):
-            t = (cur + " " + word).strip()
-            if face.length(draw, t) <= width + 1.0 or not cur:
-                cur = t
+
+def styled_spans(chars):
+    spans = []
+    for char, face, color in chars:
+        if spans and spans[-1][1] is face and spans[-1][2] == color:
+            spans[-1][0].append(char)
+        else:
+            spans.append([[char], face, color])
+    return [(''.join(text), face, color) for text, face, color in spans]
+
+
+def styled_width(draw, chars):
+    return sum(face.length(draw, text) for text, face, _ in styled_spans(chars))
+
+
+def trim_spaces(chars, left=False):
+    result = list(chars)
+    while result and result[0 if left else -1][0] in (' ', '\t', '\r'):
+        result.pop(0 if left else -1)
+    return result
+
+
+class TextLayout:
+    """One styled layout drives measurement, wrapping, ellipsis and rasterization."""
+    def __init__(self, request, draw, width=None):
+        self.base = Face(request)
+        faces = {(1.0, False, False): self.base}
+        chars = []
+        source = request.get('textRuns')
+        if not isinstance(source, list):
+            # The JS bridge supplies parsed runs for rich input. This helper
+            # never interprets arbitrary HTML, URLs, CSS or executable content.
+            source = [{'text': str(request.get('text', ''))}]
+        remaining = 65536
+        for run in source[:8192]:
+            if not isinstance(run, dict) or not isinstance(run.get('text'), str):
+                continue
+            scale = run.get('scale', 1)
+            if not isinstance(scale, (int, float)) or not 0.5 <= scale <= 2:
+                scale = 1
+            bold, italic = run.get('bold') is True, run.get('italic') is True
+            key = (float(scale), bold, italic)
+            if key not in faces:
+                options = dict(request, size=request.get('size', 16) * scale)
+                if bold:
+                    options['weight'] = 'bold'
+                    options['fonts'] = request.get('fontsBold')
+                if italic:
+                    options['style'] = 'italic'
+                    options['fonts'] = request.get('fontsBoldItalic' if bold else 'fontsItalic')
+                faces[key] = Face(options)
+            text = run['text'][:remaining]
+            remaining -= len(text)
+            color = run.get('color')
+            color = parse_color(color) if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", color) else None
+            chars.extend((char, faces[key], color) for char in text)
+            if remaining <= 0:
+                break
+        paragraphs, current = [], []
+        for char in chars:
+            if char[0] == '\n':
+                paragraphs.append(current); current = []
             else:
-                lines.append(cur); cur = word
-        lines.append(cur)
-    return lines
+                current.append(char)
+        paragraphs.append(current)
+        self.lines = []
+        wrap = bool(request.get('wrap')) and width is not None and width > 0
+        for paragraph in paragraphs:
+            if not wrap:
+                self.lines.append(paragraph)
+                continue
+            tokens, token = [], []
+            for char in paragraph:
+                is_space = char[0] in (' ', '\t', '\r')
+                if token and (token[-1][0] in (' ', '\t', '\r')) != is_space:
+                    tokens.append(token); token = []
+                token.append(char)
+            if token: tokens.append(token)
+            line = []
+            for token in tokens:
+                if line and styled_width(draw, line + token) > width + 1e-6:
+                    self.lines.append(trim_spaces(line)); line = []
+                    token = trim_spaces(token, left=True)
+                if not line:
+                    token = trim_spaces(token, left=True)
+                for char in token:
+                    if line and styled_width(draw, line + [char]) > width + 1e-6:
+                        self.lines.append(trim_spaces(line)); line = []
+                    line.append(char)
+            self.lines.append(trim_spaces(line))
+        first = max(0, min(65536, int(request.get('firstLine') or 0)))
+        self.lines = self.lines[first:]
+        maximum = request.get('maxLines')
+        maximum = max(0, min(65536, int(maximum))) if isinstance(maximum, (int, float)) else 0
+        hidden = bool(maximum and len(self.lines) > maximum)
+        if maximum:
+            self.lines = self.lines[:maximum]
+        self.ellipsized = False
+        truncate = request.get('truncation') not in (None, False, 0, '', 'none', 'clip')
+        for i, line in enumerate(self.lines):
+            needs = hidden and i == len(self.lines) - 1
+            needs = needs or bool(width and styled_width(draw, line) > width and (maximum or truncate))
+            if needs:
+                selected = line[-1] if line else ('', self.base, None)
+                ellipsis = ('…', selected[1], selected[2])
+                line = trim_spaces(line)
+                if width and styled_width(draw, line + [ellipsis]) > width:
+                    low, high = 0, len(line)
+                    while low < high:
+                        middle = (low + high + 1) // 2
+                        if styled_width(draw, line[:middle] + [ellipsis]) <= width:
+                            low = middle
+                        else:
+                            high = middle - 1
+                    line = trim_spaces(line[:low])
+                if not width or styled_width(draw, [ellipsis]) <= width:
+                    line.append(ellipsis)
+                self.lines[i] = line
+                self.ellipsized = True
+        self.widths = [styled_width(draw, line) for line in self.lines]
+        self.heights = []
+        self.ascents = []
+        base_asc, base_desc = self.base.metrics()
+        for line in self.lines:
+            metrics = [face.metrics() for _, face, _ in line] or [(base_asc, base_desc)]
+            ascent = max([base_asc] + [v[0] for v in metrics])
+            descent = max([base_desc] + [v[1] for v in metrics])
+            self.ascents.append(ascent)
+            self.heights.append(request.get('lineHeight') or ascent + descent)
+        self.width = max(self.widths or [0])
+        self.height = sum(self.heights)
 
-_WRAP = {}
-def wrap_cached(draw, text, face, width):
-    key = (text, tuple(p for p, _ in face.fonts), face.px, width)
-    r = _WRAP.get(key)
-    if r is None:
-        r = wrap_lines(draw, text, face, width)
-        if len(_WRAP) > 64: _WRAP.clear()
-        _WRAP[key] = r
-    return r
-
-def clamp_lines(draw, face, lines, width, max_lines):
-    if not max_lines or len(lines) <= max_lines:
-        return lines
-    keep = lines[:max_lines]
-    last = keep[-1] + (" " + " ".join(lines[max_lines:]) if lines[max_lines:] else "")
-    ell = "…"
-    while last and face.length(draw, last + ell) > (width or 1e9):
-        last = last[:-1]
-    keep[-1] = last.rstrip() + ell
-    return keep
+    def draw_line(self, draw, index, x, y, fill, override_color=False):
+        for text, face, color in styled_spans(self.lines[index]):
+            ascent, _ = face.metrics()
+            face.draw(draw, x, y + self.ascents[index] - ascent, text,
+                      fill if override_color or color is None else color)
+            x += face.length(draw, text)
 
 def write_rgba(path, im):
     im = im.convert("RGBA")
@@ -204,64 +289,50 @@ def do_img(r):
     return {"ok": True, "w": im.width, "h": im.height}
 
 def do_measure(r):
-    face = Face(r)
-    d = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-    text = r.get("text", ""); rich = bool(r.get("rich")) and not r.get("wrap") and re.search(r'<[^>]+>', text)
-    if r.get("rich") and not rich: text = re.sub(r'<[^>]+>', '', re.sub(r'<br\s*/?>', '\n', text))
-    lines = wrap_cached(d, text, face, r.get("width") if r.get("wrap") else None) if not rich else re.sub(r'<br\s*/?>', '\n', text).split("\n")
-    if not rich: lines = clamp_lines(d, face, lines, r.get("width"), r.get("maxLines"))
-    asc, desc = face.metrics()
-    lh = r.get("lineHeight") or (asc + desc)
-    rl = RichLine(r, face) if rich else None
-    w = max([(rl.length(d, l) if rl else face.length(d, l)) for l in lines] or [0])
     import math
-    return {"ok": True, "width": int(math.ceil(w - 1e-6)), "height": int(math.ceil(lh * len(lines) - 1e-6)), "lines": len(lines)}
+    draw = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    layout = TextLayout(r, draw, r.get('width'))
+    return {"ok": True, "width": int(math.ceil(layout.width - 1e-6)),
+            "height": int(math.ceil(layout.height - 1e-6)),
+            "lines": len(layout.lines), "ellipsized": layout.ellipsized}
+
 
 def do_txt(r):
     W, H = max(1, int(r["w"])), max(1, int(r["h"]))
-    face = Face(r)
-    im = Image.new("RGBA", (W, H), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
-    text = r.get("text", "")
+    im = Image.new("RGBA", (W, H), (0, 0, 0, 0)); draw = ImageDraw.Draw(im)
     pl, pr, pt, pb = (r.get("padL") or 0), (r.get("padR") or 0), (r.get("padT") or 0), (r.get("padB") or 0)
     inner = max(1, W - pl - pr)
-    rich = bool(r.get("rich")) and not r.get("wrap") and re.search(r'<[^>]+>', text)
-    if r.get("rich") and not rich: text = re.sub(r'<[^>]+>', '', re.sub(r'<br\s*/?>', '\n', text))
-    lines = wrap_cached(d, text, face, inner if r.get("wrap") else None) if not rich else re.sub(r'<br\s*/?>', '\n', text).split("\n")
-    fl = int(r.get("firstLine") or 0)
-    if fl > 0: lines = lines[fl:]
-    if not rich and not fl: lines = clamp_lines(d, face, lines, inner, r.get("maxLines"))
-    rl = RichLine(r, face) if rich else None
-    asc, desc = face.metrics(); lh = r.get("lineHeight") or (asc + desc)
-    total = lh * len(lines)
-    align = (r.get("align") or "left")
-    color = parse_color(r.get("color"))
-    a_ = align.replace(",", " ").split()
-    vcenter = "center-vertical" in a_ or align == "center"; hcenter = "center-horizontal" in a_ or align == "center"
-    if a_.count("center") >= 2: vcenter = hcenter = True
-    elif a_.count("center") == 1:
-        if "top" in a_ or "bottom" in a_: hcenter = True
-        elif "left" in a_ or "right" in a_: vcenter = True
-    if vcenter:
-        y0 = pt + int((H - pt - pb - total) * 0.5)
-    elif "bottom" in align:
-        y0 = H - pb - total
-    else:
-        y0 = pt
-    sh = r.get("shadow")
-    for i, line in enumerate(lines):
-        tw = rl.length(d, line) if rl else face.length(d, line)
-        if "right" in align: x = W - pr - tw
-        elif hcenter: x = pl + int((inner - tw) * 0.5)
-        else: x = pl
-        y = y0 + i * lh
+    layout = TextLayout(r, draw, inner)
+    align = r.get('align') or 'left'
+    tokens = align.replace(',', ' ').split()
+    vcenter = 'center-vertical' in tokens or align == 'center'
+    hcenter = 'center-horizontal' in tokens or align == 'center'
+    if tokens.count('center') >= 2:
+        vcenter = hcenter = True
+    elif tokens.count('center') == 1:
+        if 'top' in tokens or 'bottom' in tokens: hcenter = True
+        elif 'left' in tokens or 'right' in tokens: vcenter = True
+    if vcenter: y = pt + int((H - pt - pb - layout.height) * 0.5)
+    elif 'bottom' in align: y = H - pb - layout.height
+    else: y = pt
+    color = parse_color(r.get('color'))
+    shadow = r.get('shadow')
+    for index, line in enumerate(layout.lines):
+        width = layout.widths[index]
+        x = W - pr - width if 'right' in align else pl + int((inner - width) * 0.5) if hcenter else pl
         if y > H: break
-        if y + lh < 0: continue
-        dr = (lambda xx, yy, ll, ff: rl.draw(d, xx, yy, ll, ff)) if rl else (lambda xx, yy, ll, ff: face.draw(d, xx, yy, ll, ff))
-        if sh:
-            dr(x + sh.get("offsetX", 0), y + sh.get("offsetY", 0), line, parse_color(sh.get("color"), (0, 0, 0, 102)))
-        dr(x, y, line, color)
-    write_rgba(r["out"], im)
-    return {"ok": True, "w": W, "h": H}
+        if y + layout.heights[index] >= 0:
+            if shadow:
+                layout.draw_line(draw, index, x + shadow.get('offsetX', 0), y + shadow.get('offsetY', 0),
+                                 parse_color(shadow.get('color'), (0, 0, 0, 102)), override_color=True)
+            layout.draw_line(draw, index, x, y, color)
+        y += layout.heights[index]
+    write_rgba(r['out'], im)
+    import math
+    return {"ok": True, "w": W, "h": H,
+            "contentWidth": int(math.ceil(layout.width - 1e-6)),
+            "contentHeight": int(math.ceil(layout.height - 1e-6)),
+            "lines": len(layout.lines), "ellipsized": layout.ellipsized}
 
 OPS = {"img": do_img, "txt": do_txt, "measure": do_measure}
 
