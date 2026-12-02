@@ -8,8 +8,17 @@ This branch starts a native Android TV port of the project. The first APK contai
 - Input uses the existing renderer's `KEY name down repeat` contract. Android lifecycle events stop stick repeat and release held input.
 - `NativeRuntimeBridge` defines lifecycle, input and Surface ownership for the next native integration. Its current implementation explicitly remains disconnected.
 - Device check queries Android `MediaDrm` Widevine availability, the reported security level and connected HDCP level when supported. It queries H.264/HEVC decoder capability tables with `MediaCodecList`.
+- Device check also displays the manufacturer/model, Android/API version, supported application ABIs and actual app process bitness. It does not read serial numbers, MAC addresses, Android IDs, Netflix ESNs or build fingerprints.
 
-The device check does not create DRM sessions, fetch provisioning or licenses, read device identifiers, copy account data, or infer Netflix certification or playback permission. Reported decoder sizes are not decoded-frame tests. Android documents HDCP information as informational; DRM must enforce output policy. This initial APK has no Internet permission.
+The device check does not create DRM sessions, fetch provisioning or licenses, read unique device identifiers, copy account data, or infer Netflix certification or playback permission. Reported decoder sizes are not decoded-frame tests. Android documents HDCP information as informational; DRM must enforce output policy. This initial APK has no Internet permission.
+
+## First physical test target
+
+The selected target is an EON **SDSTB02**, reported running **Android TV 11 / API 30**, firmware **11.6.93**, security patch **2025-11-05**. These values identify the planned test environment; installation and Netflix playback have not been tested there.
+
+The [producer's manual](https://united.cloud/EAA/SDSTB02.html) documents this model and its D-pad/OK/Back remote controls, but does not establish its Android ABI or Netflix support. The device check reads actual supported ABIs rather than inferring them from a processor model. The current Java/resource-only APK has no ABI-specific native libraries; ABI selection is needed for the subsequent renderer/runtime port.
+
+Install the diagnostic preview normally, open **Check this device**, and record the displayed Android/API, ABIs, Widevine level and H.264/HEVC capability results. The screen does not sign in or start Netflix. A later real title playback test must establish whether the Android runtime receives a usable license on this device.
 
 ## Build
 
