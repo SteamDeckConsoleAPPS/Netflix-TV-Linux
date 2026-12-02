@@ -1,7 +1,8 @@
 # macOS ARM64 preview
 
-This is an experimental native port of tag `v0.1.0-preview.1` on branch
-`macos-arm64`. It preserves the original Netflix TV UI and upstream credits.
+This is an experimental native port of tag `v0.1.0-preview.1`, developed on
+local branch `macos-arm64` and published on GitHub as `macos-version`. It
+preserves the original Netflix TV UI and upstream credits.
 It is **not yet a working protected Netflix player**.
 
 ## Observed on 2026-12-02
