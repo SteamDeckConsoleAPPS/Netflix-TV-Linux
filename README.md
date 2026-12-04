@@ -1,205 +1,70 @@
-# Netflix TV/Console App for Linux
+# Netflix TV for Linux
 
-**The Netflix TV experience, built for a controller and a Linux screen.**
+The original Netflix television experience in a Linux window, designed for couch viewing and controller navigation.
 
-Browse the original TV interface, choose your profile and watch in a native Linux window. Designed for the couch, with Steam Deck and SteamOS as target platforms.
+**Working development preview.** Sign-in, profiles, films/episodes and subtitles have been confirmed. Playback also works on a physical Steam Deck; the development player has measured decoded **1920×1080** video. **Netflix 4K is not working.**
 
-[Download previews](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/releases) · [Ελληνικά](README.el.md) · [Screenshots](#screenshots) · [Build and run](#build-and-run) · [Roadmap](#roadmap) · [Credits](#credits)
+[Ελληνικά](README.el.md) · [All apps](https://github.com/SteamDeckConsoleAPPS) · [Releases](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/releases)
 
-[![Checks](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/actions/workflows/checks.yml/badge.svg)](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/actions/workflows/checks.yml)
+<!-- release-status:start -->
+**AppImage:** [Download 0.1.0-preview.2](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/releases/tag/v0.1.0-preview.2) for Linux x86_64. This main-channel preview includes the Steam Deck startup fixes for host display-library compatibility and private playback FIFOs, plus `--check-graphics` diagnostics.
 
-> **Development preview.** Sign-in, profile selection and protected film/episode playback have been confirmed on the development PC, including actual decoded **1920 × 1080** video. Playback reliability is still being improved: visible picture freezes remain, and whole-system freezes have also been reported. Netflix 4K/HDR and physical Steam Deck testing are not complete. AppImage previews are available for fresh-machine testing.
+The exact AppImage passed its isolated packaged-tool, synthetic GLX/EGL and FIFO checks. Protected playback and physical Steam Deck testing of this rebuilt candidate remain pending; this is not a verified 4K release. Source: [`d0ae6ef`](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/tree/d0ae6ef824da72f8e407d138819b64e1c9315e67) on [`fix/steamdeck-startup`](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/tree/fix/steamdeck-startup). The release supplies checksums, build/validation records and both required corresponding-source archives.
+<!-- release-status:end -->
 
-## Download previews
+## Features
 
-| AppImage | Branch | Use |
-| --- | --- | --- |
-| **Main** | [`main`](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/tree/main) | Working H.264 / 1080p checkpoint. |
-| **HEVC experimental** | [`hevc`](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/tree/hevc) | Software HEVC decoding experiments and first-failure stream diagnostics; playback stops are unresolved. |
-
-Download from [Releases](https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux/releases). First run acquires external components from their official servers and asks you to sign in. Account state is never included in the download. See [setup, checks and limitations](docs/appimage.md). Both candidates are development previews; **neither establishes Netflix 4K**.
-
-## What is included
-
-| Feature | Current implementation |
-| --- | --- |
-| Original TV interface | Service-supplied TV scripts, catalogue, artwork and profile-dependent content, with an explicit guarded top-navigation preference. |
-| Profiles and browsing | Sign-in, profile selection, Home and title-details screens observed in real runs. Complete navigation coverage is still being tested. |
-| Hybrid input | Controller and keyboard focus navigation, mouse hover/click, both wheel axes, and single-finger tap/drag/swipe handling. Physical Steam Deck touch validation is pending. |
-| Native rendering | SDL/OpenGL ES scenes, rounded clipping, multilingual font fallback and styled text labels. |
-| Playback | Protected-title playback and subtitles observed; offered, selected and decoded resolutions are measured independently. |
-| Optional I420 rendering | CDM-produced eight-bit Y/U/V planes can go directly to the GLES shader, avoiding the legacy CPU conversion to RGBA. |
-| Private local state | Separate application profiles, asset sets, caches and per-run numeric diagnostics under the XDG directories. |
-
-The TV interface and content come from Netflix. The Linux runtime implements the native rendering, input and media contracts needed to run it. Interface changes still depend on the selected build, service rollout and supported native features; automatic discovery and safe activation of new UI builds remain work in progress.
+- Original service-supplied TV interface, catalogue, artwork and profile-dependent content.
+- Controller/keyboard focus navigation, mouse input, wheel navigation and touch handling.
+- Native SDL/OpenGL ES rendering, rounded clipping, multilingual text and optional planar I420 frame transport.
+- Private application profiles, caches and scalar playback diagnostics under XDG directories.
+- A working H.264 playback path kept separate from experimental HEVC/UHD work.
 
 ## Screenshots
 
-These are real application captures from earlier compatibility runs. They document the original TV interface and an older top-navigation branch; they are not proof that every current TV screen or the complete 2026 design has been reproduced.
+<table>
+<tr><td width="50%"><img src="docs/screenshots/tv-home-modern.jpg" alt="Original TV Home — top-navigation compatibility capture." width="480" /><br />Original TV Home — top-navigation compatibility capture.</td><td width="50%"><img src="docs/screenshots/tv-home-compatibility.jpg" alt="Original TV Home — service-selected navigation capture." width="480" /><br />Original TV Home — service-selected navigation capture.</td></tr>
+</table>
 
-**Top navigation — original TV interface, compatibility capture**
+## Try on Steam Deck / Linux
 
-![Original TV Home with top navigation running in the Linux application](docs/screenshots/tv-home-modern.jpg)
+When a verified AppImage asset is available, make it executable and open it once in Desktop Mode. Add it to Steam as a native Linux non-Steam game, **without Proton**. Use the provider's ordinary sign-in screens. First setup needs internet access; some playback runtimes request one restart.
 
-<details>
-<summary>Service-selected navigation — earlier application capture</summary>
-
-![Original TV Home with side navigation running in the Linux application](docs/screenshots/tv-home-compatibility.jpg)
-
-</details>
+If FUSE is unavailable, `--appimage-extract-and-run` is the fallback for supporting AppImages. Keep sandboxing enabled. Each app, build and handheld needs its own physical-device test; a development-PC playback result is a separate milestone.
 
 ## Controls
 
-| Controller | Keyboard | Binding |
-| --- | --- | --- |
-| D-pad / left stick | Arrow keys | Move focus |
-| A | Enter | Select |
-| B | Esc | Back |
-| X | — | Pause shortcut |
-| Y | — | Search shortcut |
-| LB / RB | — | Shoulder-button actions supplied to the current TV screen |
-| — | F11 | Toggle window fullscreen |
+D-pad / left stick → arrows · A → Enter · B → Esc · F11 → fullscreen. Hybrid mouse, wheel and touch input are implemented.
 
-The TV layout stays the same when using a pointer. Mouse hover and click select interactive items; the wheel moves between TV rows/items, including horizontal navigation. Touch supports tapping, dragging supported controls and swiping between items, with duplicate emulated mouse events suppressed. These paths have automated bridge/SDL checks; physical Steam Deck touch testing is pending.
+## Validation and limits
 
-Focus behavior, shortcuts and text entry still need testing across all TV screens and on physical Steam Deck hardware.
+Screenshots document real earlier compatibility runs, not a promise that every current TV rollout is identical. UI changes depend on Netflix’s selected build and service rollout. The development PC showed intermittent freezes, while the physical Steam Deck test played smoothly. Long sessions, every title, suspend/resume and complete input coverage still need testing. HEVC is experimental, and neither HEVC decoding nor a quality badge proves protected UHD/HDR playback.
 
-## Build and run
+[Validation](docs/validation.md) · [Video quality](docs/video-quality.md) · [UHD investigation](docs/uhd-investigation.md) · [CENC research](docs/cenc-research.md)
 
-### 1. Prerequisites
+<details>
+<summary>Source development</summary>
 
-- Linux, Node.js **22 or 24**, and Python 3 with **Pillow**.
-- C/C++ compilers, `pkg-config`, SDL2 and OpenGL ES development libraries.
-- FFmpeg with the required audio output support, a working PulseAudio-compatible audio server, `curl` and Fontconfig.
-- A compatible external TV asset set. TV scripts, boot configuration, fonts and the playback CDM are supplied separately and are not included in this repository. An account with access to the selected content is required for playback.
-
-On Debian/Ubuntu, the native/runtime dependency packages can be installed with:
+Requires Node.js 22/24, Python 3, C/C++ tools, SDL2/GLES, FFmpeg and Fontconfig. A compatible externally supplied TV asset set and CDM are required for source playback; no signed-in runtime is included.
 
 ```sh
-sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libsdl2-dev libgles2-mesa-dev \
-  python3-pil ffmpeg curl fontconfig
-```
-
-Install Node.js 22 or 24 separately if the distribution's default version is older.
-
-### 2. Build the application helpers
-
-```sh
-git clone https://github.com/SteamDeckConsoleAPPS/Netflix-TV-Linux.git
-cd Netflix-TV-Linux
 npm run native:check
 npm run native:build
+npm run check
+npm test
+python3 -m unittest discover -s test -p '*_test.py' -v
 ```
 
-This builds `scene_viewer` and `cdmhost` in `build/native/`. Building the host does not supply a CDM or service authorization. The source-build instructions below are an alternative to the [AppImage previews](docs/appimage.md). DEB packaging is not yet provided.
-
-### 3. Select compatible assets and launch
-
-The selected asset directory must contain the matching `tvui/apps/gibbontvui/<BUILD_ID>/release/` scripts and the required `boot/upgrade_policy.json` and `boot/nonmember_policy.txt` files. Protected playback additionally needs a compatible CDM under `cdm/libwidevinecdm.so`.
-
-For an asset set containing the audited November 27 client:
+For a supplied compatible asset set:
 
 ```sh
 npm start -- --assets-dir /absolute/path/to/assets \
   --build-id 20261127_54832 --ui-mode modern
 ```
 
-The window stays open until closed. The defaults remain **H.264**, **software decoding** and the **RGBA frame transport**. Use `--help` to see all available flags.
+Use `node src/app/main.cjs --help` for source options. Keep **H.264/software decoding** as the working baseline. Original assets, account state and raw diagnostics stay outside Git.
 
-| Option | Purpose |
-| --- | --- |
-| `--ui-mode service` | Preserve the service-selected interface; this is the default. |
-| `--ui-mode modern` | Prefer the audited original top-navigation branch when its compatibility checks pass. |
-| `--frame-format i420` | Enable the explicit I420-to-GLES path with a matching rebuilt viewer. |
-| `--display-backend x11` / `wayland` | Select the SDL display backend; coverage and presentation timing remain under investigation. |
-| `--ca-file /absolute/path/to/public-ca.pem` | Use an application-specific public CA bundle while retaining certificate and hostname verification. |
-| `--seconds 25` | Bound a development run to 25 seconds. |
-
-`--video-decoder nvdec` and `--video-codecs h264-hevc` are research options. The separate HEVC branch has decoded protected HEVC 1080p, but sessions still stop with unresolved stream initialization failures. **Use H.264 for the current working playback path.**
-
-An existing compatible runtime tree can be imported with `scripts/import-runtime-assets.py`. It expects the supported `tvui/` and `port2/` source layout, creates a new private asset set, and returns its `assetsDir`; existing sets are left unchanged. Inspect the available arguments with:
-
-```sh
-python3 scripts/import-runtime-assets.py --help
-```
-
-### Local configuration
-
-Settings can be saved in `$XDG_CONFIG_HOME/netflix-tv/config.json`, normally `~/.config/netflix-tv/config.json`:
-
-```json
-{
-  "assetsDir": "/absolute/path/to/assets",
-  "buildId": "20261127_54832",
-  "uiMode": "modern",
-  "videoCodecs": "h264",
-  "videoDecoder": "software",
-  "frameFormat": "rgba"
-}
-```
-
-Then launch with `npm start`. Command-line arguments override the local settings. Profiles, account state, original assets and private diagnostics stay outside the source tree.
-
-## Playback quality
-
-**Real protected 1080p playback has been observed. Netflix 4K is not working; HDR playback remains unverified.** Local clear-media tests have separately confirmed HEVC 4K 8-bit and Main10 decoding through NVIDIA NVDEC on the development PC. That does not establish protected-media authorization, hardware-secure output, HDR rendering or end-to-end Netflix UHD playback.
-
-The I420 renderer handles eight-bit frames with an explicit BT.601 limited-range compatibility conversion. The protected H.264 path still uses the CDM's decoder. Selecting I420 does not move that completed decode onto NVDEC.
-
-The [video-quality investigation](docs/video-quality.md) and [UHD report](docs/uhd-investigation.md) record the current evidence and limitations. See the [validation checkpoint](docs/validation.md) and [changelog](CHANGELOG.md) for what was checked. Read already-recorded playback metadata without changing the session:
-
-```sh
-node scripts/playback-status.mjs --runtime-dir /absolute/path/to/run-directory
-```
-
-Private run reports normally live under `$XDG_STATE_HOME/netflix-tv/runs/` or `~/.local/state/netflix-tv/runs/`. They distinguish offered streams, selection, decoded dimensions and CPU-side frame/presentation timing. A quality badge, a large window or zero recorded drops does not establish smooth playback or actual UHD output.
-
-## Development and validation
-
-```sh
-npm run check
-npm test
-python3 -m unittest discover -s test -p '*_test.py' -v
-node src/app/main.cjs --help
-node src/app/main.cjs --check
-```
-
-To enable the optional real offscreen SDL/GLES rendering tests after building the matching viewer:
-
-```sh
-NETFLIX_TV_NATIVE_VIEWER_TEST="$PWD/build/native/scene_viewer" \
-  python3 -m unittest discover -s test -p '*_test.py' -v
-```
-
-Core checks use synthetic data and do not require a Netflix account. Original-artifact contract tests are optional and require separately supplied assets. Automated checks and synthetic decoder tests do not establish release readiness or playback stability.
-
-```text
-src/app/       Application entry point
-src/core/      Configuration, profiles, bundles and runtime integration
-src/runtime/   TV compatibility, media and service bridges
-src/native/    Scene renderer, text/image helper and media host
-scripts/       Build, import and diagnostic tools
-test/          Offline and optional native integration checks
-```
-
-## Roadmap
-
-- [x] Run the original TV interface, sign-in, profile selection and protected-title playback on the development PC.
-- [x] Verify actual decoded 1080p and compare offered, selected and decoded video metadata.
-- [x] Add guarded modern navigation, styled text and optional planar I420 rendering.
-- [ ] Resolve picture freezes and investigate reports of whole-system freezes.
-- [ ] Complete Home, Shows, Movies, My Netflix, search, focus and title-switching validation.
-- [ ] Complete verified UI update discovery, staging, activation and rollback.
-- [ ] Develop supported protected-media and output-protection integration; verify UHD/HDR separately.
-- [ ] Test Steam Deck / SteamOS, handheld and docked controllers, and display backends on real hardware.
-- [ ] Deliver an installer, release packages and update handling.
-- [ ] Add Desktop mode using the shared application core.
-- [ ] Explore an Android / Android TV backend with remote-friendly navigation for compatible TV boxes.
-
-## Contributing
-
-Focused changes, reproducible issues and measured results are welcome. Include the revision, distribution, graphics driver, affected flow and actual checks performed. Keep account data, pairing codes, cookies, tokens, licenses, media files and raw private diagnostics out of issues and Git.
+</details>
 
 ## Credits
 
